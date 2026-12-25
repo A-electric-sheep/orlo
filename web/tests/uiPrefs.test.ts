@@ -4,6 +4,7 @@ import {
   DEFAULT_UI_PREFS,
   HOME_LAYOUT_OPTIONS,
   migrateUiPrefs,
+  resolveSidebarItemPlacement,
   type HomeLayoutPreset,
 } from "../src/utils/uiPrefs.ts";
 
@@ -86,5 +87,77 @@ describe("migrateUiPrefs (homeLayout backward & forward compatibility)", () => {
     assert.equal(migrateUiPrefs({ busySendMode: "queue" }).busySendMode, "queue");
     assert.equal(migrateUiPrefs({ busySendMode: "steer" }).busySendMode, "steer");
     assert.equal(migrateUiPrefs({ busySendMode: "invalid_mode" }).busySendMode, "queue");
+  });
+
+  it("backfills sidebarItemPlacement={} and showPinnedSection=true by default", () => {
+    const migrated = migrateUiPrefs({});
+    assert.deepEqual(migrated.sidebarItemPlacement, {});
+    assert.equal(migrated.showPinnedSection, true);
+  });
+
+  it("round-trips built-in and plugin:* sidebarItemPlacement overrides and filters invalid values", () => {
+    const migrated = migrateUiPrefs({
+      sidebarItemPlacement: {
+        inbox: "hidden",
+        studio: "top",
+        bots: "more",
+        locks: "hidden",
+        "plugin:project-mode": "top",
+        "plugin:serialkit": "hidden",
+        "  trimmed_future  ": "more",
+        invalid_val: "floating",
+        broken_num: 123,
+        "": "top",
+      },
+      showPinnedSection: false,
+    });
+    assert.deepEqual(migrated.sidebarItemPlacement, {
+      inbox: "hidden",
+      studio: "top",
+      bots: "more",
+      locks: "hidden",
+      "plugin:project-mode": "top",
+      "plugin:serialkit": "hidden",
+      trimmed_future: "more",
+    });
+    assert.equal(migrated.showPinnedSection, false);
+    assert.equal(migrateUiPrefs({ showPinnedSection: "yes" }).showPinnedSection, true);
+  });
+
+  it("transparently migrates legacy sidebarFoldedTabs into sidebarItemPlacement when placement map is absent", () => {
+    const migrated = migrateUiPrefs({
+      sidebarFoldedTabs: ["studio", "history", "  future_tab  ", 42, ""],
+      x_unknown_future: "keep-me",
+    }) as Record<string, unknown>;
+    assert.deepEqual(migrated.sidebarItemPlacement, {
+      studio: "more",
+      history: "more",
+      future_tab: "more",
+    });
+    assert.equal(migrated.x_unknown_future, "keep-me");
+
+    // Explicit sidebarItemPlacement (including empty reset `{}`) takes precedence over legacy sidebarFoldedTabs
+    const reset = migrateUiPrefs({
+      sidebarFoldedTabs: ["studio", "bots"],
+      sidebarItemPlacement: {},
+    });
+    assert.deepEqual(reset.sidebarItemPlacement, {});
+  });
+
+  it("resolves sidebar item placements cleanly across focus/full presets and explicit overrides", () => {
+    assert.equal(resolveSidebarItemPlacement("inbox", "focus", {}), "top");
+    assert.equal(resolveSidebarItemPlacement("plugins", "focus", {}), "top");
+    assert.equal(resolveSidebarItemPlacement("studio", "focus", {}), "more");
+    assert.equal(resolveSidebarItemPlacement("studio", "full", {}), "top");
+    assert.equal(resolveSidebarItemPlacement("studio", "focus", { studio: "top" }), "top");
+    assert.equal(resolveSidebarItemPlacement("studio", "full", { studio: "more" }), "more");
+    assert.equal(resolveSidebarItemPlacement("bots", "full", { bots: "hidden" }), "hidden");
+    assert.equal(resolveSidebarItemPlacement("plugin:demo", "focus", {}, true), "more");
+    assert.equal(resolveSidebarItemPlacement("plugin:demo", "focus", {}, false), "top");
+    assert.equal(resolveSidebarItemPlacement("plugin:demo", "full", {}, true), "top");
+    assert.equal(
+      resolveSidebarItemPlacement("plugin:demo", "focus", { "plugin:demo": "hidden" }, false),
+      "hidden"
+    );
   });
 });

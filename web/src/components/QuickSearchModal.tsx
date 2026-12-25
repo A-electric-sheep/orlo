@@ -17,6 +17,7 @@ import {
   Play,
   RefreshCw,
   Search,
+  SlidersHorizontal,
   Snowflake,
   Sparkles,
   SquarePen,
@@ -126,7 +127,7 @@ export const QuickSearchModal: React.FC<QuickSearchModalProps> = ({
     const archivedSet = new Set(archivedThreadIds);
 
     const workbenchPluginActions: SearchItem[] = ((overview?.plugins || []) as PluginInfo[])
-      .filter((p) => resolveWorkbenchVisible(p))
+      .filter((p) => (p.tool_id || p.id) !== "orlo-runtime" && resolveWorkbenchVisible(p))
       .sort((a, b) => (a.ui?.nav_order ?? 0) - (b.ui?.nav_order ?? 0))
       .map((p) => {
         const pid = p.tool_id || p.id || "";
@@ -134,10 +135,10 @@ export const QuickSearchModal: React.FC<QuickSearchModalProps> = ({
         return {
           id: `act:wb-plugin:${pid}`,
           group: "actions" as const,
-          title: `打开${navLabel}`,
-          subtitle: p.description || "一级工作台扩展插件",
-          keywords: pid,
-          badge: "工作台",
+          title: isEn ? `Open ${navLabel}` : `打开${navLabel}`,
+          subtitle: p.description || pick("一级工作台扩展插件", "Workbench plugin"),
+          keywords: `${pid} ${p.label || ""} ${navLabel} plugin workbench 插件 工作台`,
+          badge: pick("工作台", "Plugin"),
           badgeTone: "muted" as const,
           icon: <Blocks size={14} />,
           onSelect: () => {
@@ -232,8 +233,9 @@ export const QuickSearchModal: React.FC<QuickSearchModalProps> = ({
       {
         id: "act:inbox",
         group: "actions",
-        title: "打开待办审批",
-        subtitle: "处理待确认节点、操作授权与优化提案",
+        title: pick("打开待办审批", "Open Approvals"),
+        subtitle: pick("处理待确认节点、操作授权与优化提案", "Review pending L2 gates, permissions, and proposals"),
+        keywords: "inbox approvals gate l2 待办 审批 授权",
         badge: (overview?.inbox_count || 0) > 0 ? String(overview?.inbox_count) : undefined,
         badgeTone: "amber",
         icon: <Inbox size={14} />,
@@ -245,8 +247,9 @@ export const QuickSearchModal: React.FC<QuickSearchModalProps> = ({
       {
         id: "act:studio",
         group: "actions",
-        title: "打开工作流画布",
-        subtitle: "可视化编排与运行监控",
+        title: pick("打开工作流画布", "Open Workflows"),
+        subtitle: pick("可视化编排与运行监控", "Visual workflow DAG editor & live monitor"),
+        keywords: "studio workflows dag graph 工作流 画布 编排",
         icon: <Workflow size={14} />,
         onSelect: () => {
           setActiveTab("studio");
@@ -256,8 +259,9 @@ export const QuickSearchModal: React.FC<QuickSearchModalProps> = ({
       {
         id: "act:programs",
         group: "actions",
-        title: "打开多工程统筹",
-        subtitle: "跨多个项目统一跟踪进度、代码改动与方案评审",
+        title: pick("打开多工程统筹", "Open Programs"),
+        subtitle: pick("跨多个项目统一跟踪进度、代码改动与方案评审", "Coordinate work across multiple repositories"),
+        keywords: "programs multi-project board 多工程 统筹 联席评审",
         badge: (overview?.programs_count || 0) > 0 ? String(overview?.programs_count) : undefined,
         icon: <Layers size={14} />,
         onSelect: () => {
@@ -269,8 +273,9 @@ export const QuickSearchModal: React.FC<QuickSearchModalProps> = ({
       {
         id: "act:history",
         group: "actions",
-        title: "打开运行历史与统计",
-        subtitle: "查看运行统计、24 小时趋势与执行记录",
+        title: pick("打开运行历史与统计", "Open History"),
+        subtitle: pick("查看运行统计、24 小时趋势与执行记录", "Inspect execution runs and 24h metrics"),
+        keywords: "history runs stats metrics 运行历史 统计 记录",
         icon: <History size={14} />,
         onSelect: () => {
           setActiveTab("history");
@@ -280,8 +285,9 @@ export const QuickSearchModal: React.FC<QuickSearchModalProps> = ({
       {
         id: "act:bots",
         group: "actions",
-        title: "打开自动化任务",
-        subtitle: "管理定时运行、文件监听与消息触发任务",
+        title: pick("打开自动化任务", "Open Automations"),
+        subtitle: pick("管理定时运行、文件监听与消息触发任务", "Manage scheduled, file-watch, and webhook sentinels"),
+        keywords: "bots automations cron sentinel 自动化 哨兵 定时",
         icon: <Bot size={14} />,
         onSelect: () => {
           setActiveTab("bots");
@@ -291,8 +297,9 @@ export const QuickSearchModal: React.FC<QuickSearchModalProps> = ({
       {
         id: "act:memory",
         group: "actions",
-        title: "打开记忆库",
-        subtitle: "搜索与管理长期项目记忆",
+        title: pick("打开记忆库", "Open Memory"),
+        subtitle: pick("搜索与管理长期项目记忆", "Search and manage shared project memories"),
+        keywords: "memory fts knowledge 记忆库 长期记忆",
         icon: <Brain size={14} />,
         onSelect: () => {
           setActiveTab("memory");
@@ -302,12 +309,25 @@ export const QuickSearchModal: React.FC<QuickSearchModalProps> = ({
       {
         id: "act:plugins",
         group: "actions",
-        title: "打开引擎与插件",
-        subtitle: "检查 AI 引擎登录状态与管理扩展工具",
+        title: pick("打开引擎与插件", "Open Engines & Plugins"),
+        subtitle: pick("检查 AI 引擎登录状态与管理扩展工具", "Manage ACP engines, MCP servers, and plugins"),
+        keywords: "plugins engines acp mcp 引擎 插件 工具",
         icon: <Blocks size={14} />,
         onSelect: () => {
           setActiveTab("plugins");
           onClose();
+        },
+      },
+      {
+        id: "act:customize-sidebar",
+        group: "actions",
+        title: t("nav.customizeSidebar"),
+        subtitle: pick("配置工作台外置、收纳、隐藏及置顶常用区", "Configure Top / More / Hidden per workbench and Pinned section"),
+        keywords: "sidebar workbench customize hide pin fold nav 侧边栏 工作台 自定义 隐藏 收纳 外置 置顶 导航",
+        icon: <SlidersHorizontal size={14} />,
+        onSelect: () => {
+          onClose();
+          window.dispatchEvent(new CustomEvent("wf:open-sidebar-customize"));
         },
       },
       {

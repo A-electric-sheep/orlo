@@ -477,6 +477,8 @@ h1, h2, h3, h4,
 .ade-ov-popover,
 .ade-plugin-dock-mgr-popover,
 .ade-plugin-dock-popover .ade-plugin-widget-card,
+.ade-sidebar-cust-popover,
+.ade-nav-ctx-menu,
 .ade-pin-picker,
 .ade-qsearch-dialog,
 .wf-switcher-popover,
@@ -516,7 +518,11 @@ h1, h2, h3, h4,
 :root[data-has-wallpaper="chat"] .ade-plugin-dock-popover .ade-plugin-widget-card,
 :root[data-has-wallpaper="all"] .ade-plugin-dock-popover .ade-plugin-widget-card,
 :root[data-has-wallpaper="chat"] .ade-queue-dock,
-:root[data-has-wallpaper="all"] .ade-queue-dock {
+:root[data-has-wallpaper="all"] .ade-queue-dock,
+:root[data-has-wallpaper="chat"] .ade-sidebar-cust-popover,
+:root[data-has-wallpaper="all"] .ade-sidebar-cust-popover,
+:root[data-has-wallpaper="chat"] .ade-nav-ctx-menu,
+:root[data-has-wallpaper="all"] .ade-nav-ctx-menu {
   background: color-mix(in srgb, var(--surface-popover, var(--bg-panel)) 92%, transparent);
   backdrop-filter: var(--glass-blur);
 }
@@ -961,6 +967,8 @@ h1, h2, h3, h4,
 .ade-bg-tasks-popover,
 .ade-mcp-popover,
 .ade-ov-popover,
+.ade-sidebar-cust-popover,
+.ade-nav-ctx-menu,
 .wf-switcher-popover,
 .model-picker-popover.is-below {
   border-color: color-mix(in srgb, var(--border) 82%, transparent);
@@ -989,6 +997,8 @@ h1, h2, h3, h4,
 :root[data-theme="dark"] .ade-bg-tasks-popover,
 :root[data-theme="dark"] .ade-mcp-popover,
 :root[data-theme="dark"] .ade-ov-popover,
+:root[data-theme="dark"] .ade-sidebar-cust-popover,
+:root[data-theme="dark"] .ade-nav-ctx-menu,
 :root[data-theme="dark"] .wf-switcher-popover,
 :root[data-theme="dark"] .model-picker-popover.is-below {
   box-shadow:

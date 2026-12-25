@@ -1,4 +1,4 @@
-import React, { useEffect, useId, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import {
   Activity,
@@ -56,14 +56,20 @@ import {
 } from "lucide-react";
 import { api } from "../api/client";
 import { formatRelativeTimeI18n, useI18n, type ResolvedLocale } from "../i18n";
-import { loadUiPrefs, saveUiPrefs, subscribeUiPrefs, type SidebarMode } from "../utils/uiPrefs";
+import {
+  loadUiPrefs,
+  resolveSidebarItemPlacement,
+  saveUiPrefs,
+  subscribeUiPrefs,
+  type SidebarItemPlacement,
+  type SidebarMode,
+} from "../utils/uiPrefs";
 import { SmoothCollapse } from "./SmoothCollapse";
 import { openProjectInSettings } from "./CreateProjectModal";
 import {
-  extractPluginIdFromTab,
-  isPluginWorkbenchTab,
   makePluginWorkbenchTab,
   useGraphStore,
+  type StudioTab,
 } from "../stores/graphStore";
 import { resolveWorkbenchVisible, usePluginUiStore } from "../stores/pluginUiStore";
 import { useRunStore } from "../stores/runStore";
@@ -82,24 +88,17 @@ type PinnedKey = string; // "bot:<id>" | "wf:<id>"
 const PINNED_ITEMS_KEY = "wf_sidebar_pinned_items_v1";
 const PREFERRED_WF_ORDER = ["quickstart_demo", "pr_code_audit", "research_swarm_report"];
 
-function getFoldableTabLabel(tab: string, isEn: boolean): string | null {
-  switch (tab) {
-    case "studio":
-      return isEn ? "Workflows" : "工作流";
-    case "programs":
-      return isEn ? "Programs" : "多工程统筹";
-    case "history":
-      return isEn ? "History" : "运行历史";
-    case "bots":
-      return isEn ? "Automations" : "自动化";
-    case "plugins":
-      return isEn ? "Engines & Plugins" : "引擎与插件";
-    case "memory":
-      return isEn ? "Memory" : "记忆库";
-    default:
-      return null;
-  }
-}
+type ConfigurableBuiltinTab = "inbox" | "plugins" | "studio" | "programs" | "history" | "bots" | "memory";
+
+const CONFIGURABLE_BUILTIN_TABS: readonly ConfigurableBuiltinTab[] = [
+  "inbox",
+  "plugins",
+  "studio",
+  "programs",
+  "history",
+  "bots",
+  "memory",
+] as const;
 
 function loadPinnedKeys(): PinnedKey[] | null {
   if (typeof window === "undefined") return null;
@@ -255,7 +254,28 @@ export const AppSidebar: React.FC<AppSidebarProps> = ({ theme, onToggleTheme, on
   const workbenchBadges = usePluginUiStore((s) => s.workbenchBadges);
   const [showSidebarPerfHud, setShowSidebarPerfHud] = useState<boolean>(() => Boolean(loadUiPrefs().showSidebarPerfHud));
   const [sidebarMode, setSidebarMode] = useState<SidebarMode>(() => loadUiPrefs().sidebarMode || "focus");
+  const [sidebarItemPlacement, setSidebarItemPlacement] = useState<Record<string, SidebarItemPlacement>>(
+    () => loadUiPrefs().sidebarItemPlacement || {}
+  );
+  const [showPinnedSection, setShowPinnedSection] = useState<boolean>(
+    () => loadUiPrefs().showPinnedSection !== false
+  );
   const [focusMoreOpen, setFocusMoreOpen] = useState<boolean>(false);
+  const [customizeOpen, setCustomizeOpen] = useState<boolean>(false);
+  const [customizePos, setCustomizePos] = useState<{ left: number; top: number }>({ left: 272, top: 48 });
+  const [navCtxMenu, setNavCtxMenu] = useState<{
+    itemId: string;
+    label: string;
+    configuredPlacement: SidebarItemPlacement;
+    isInbox: boolean;
+    x: number;
+    y: number;
+  } | null>(null);
+  const sidebarAsideRef = useRef<HTMLElement | null>(null);
+  const sidebarNavRef = useRef<HTMLElement | null>(null);
+  const customizeBtnRef = useRef<HTMLButtonElement | null>(null);
+  const customizePopRef = useRef<HTMLDivElement | null>(null);
+  const navCtxMenuRef = useRef<HTMLDivElement | null>(null);
   const [privacyEnabled, setPrivacyEnabled] = useState<boolean>(true);
   const [togglingPrivacy, setTogglingPrivacy] = useState<boolean>(false);
   const [privacyAuditTotal, setPrivacyAuditTotal] = useState<number>(0);
@@ -268,40 +288,54 @@ export const AppSidebar: React.FC<AppSidebarProps> = ({ theme, onToggleTheme, on
     [overview?.plugins]
   );
 
-  const activeFoldableLabel = useMemo(() => {
-    const builtIn = getFoldableTabLabel(activeTab, isEn);
-    if (builtIn) return builtIn;
-    if (isPluginWorkbenchTab(activeTab)) {
-      const pid = extractPluginIdFromTab(activeTab);
-      const matched = workbenchPlugins.find((p) => (p.tool_id || p.id) === pid);
-      if (matched && (matched.ui?.nav_after || "programs") !== "inbox") {
-        return (matched.ui?.nav_label || matched.label || pid || "").trim();
-      }
-    }
-    return null;
-  }, [activeTab, isEn, workbenchPlugins]);
-
   useEffect(
     () =>
       subscribeUiPrefs((next) => {
         setShowSidebarPerfHud(Boolean(next.showSidebarPerfHud));
         setSidebarMode(next.sidebarMode || "focus");
+        setSidebarItemPlacement(next.sidebarItemPlacement || {});
+        setShowPinnedSection(next.showPinnedSection !== false);
       }),
     []
   );
-
-  // When navigating (e.g. via Ctrl+K) into a tab folded inside "更多工作台", auto-expand so active item is visible.
-  useEffect(() => {
-    if (sidebarMode === "focus" && activeFoldableLabel) {
-      setFocusMoreOpen(true);
-    }
-  }, [activeFoldableLabel, sidebarMode]);
 
   const handleToggleSidebarMode = () => {
     const next: SidebarMode = sidebarMode === "focus" ? "full" : "focus";
     saveUiPrefs({ sidebarMode: next });
     showToast(next === "focus" ? t("nav.toastFocusOn") : t("nav.toastFocusOff"), "info");
   };
+
+  const handleSetItemPlacement = useCallback((itemId: string, placement: SidebarItemPlacement) => {
+    const cur = loadUiPrefs().sidebarItemPlacement || {};
+    const next = { ...cur, [itemId]: placement };
+    setSidebarItemPlacement(next);
+    saveUiPrefs({ sidebarItemPlacement: next });
+  }, []);
+
+  const handleRestoreItemVisible = useCallback((itemId: string) => {
+    const cur = loadUiPrefs().sidebarItemPlacement || {};
+    if (!(itemId in cur)) return;
+    const next = { ...cur };
+    delete next[itemId];
+    setSidebarItemPlacement(next);
+    saveUiPrefs({ sidebarItemPlacement: next });
+  }, []);
+
+  const handleToggleShowPinnedSection = useCallback(() => {
+    const next = !showPinnedSection;
+    setShowPinnedSection(next);
+    saveUiPrefs({ showPinnedSection: next });
+  }, [showPinnedSection]);
+
+  const handleResetSidebarCustomization = useCallback(() => {
+    setSidebarItemPlacement({});
+    setShowPinnedSection(true);
+    saveUiPrefs({ sidebarItemPlacement: {}, showPinnedSection: true });
+    showToast(t("nav.customizeResetToast"), "info");
+  }, [showToast, t]);
+
+  const hasCustomSidebarOverrides =
+    Object.keys(sidebarItemPlacement).length > 0 || !showPinnedSection;
 
   useEffect(() => {
     const fetchPrivacyState = () => {
@@ -847,13 +881,344 @@ export const AppSidebar: React.FC<AppSidebarProps> = ({ theme, onToggleTheme, on
     );
   };
 
-  const renderWorkbenchPluginItems = (anchor: PluginNavPlacement, collapsed = false) => {
-    const matched = workbenchPlugins.filter((p) => (p.ui?.nav_after || "programs") === anchor);
-    if (matched.length === 0) return null;
-    return matched.map((p) => {
-      const pid = p.tool_id || p.id || "";
-      const tabKey = makePluginWorkbenchTab(pid);
-      const navLabel = (p.ui?.nav_label || p.label || pid).trim();
+  // Allow Ctrl+K Quick Search to open the Customize Sidebar popover directly
+  useEffect(() => {
+    const onOpenCustomize = () => {
+      if (sidebarCollapsed) setSidebarCollapsed(false);
+      setNavCtxMenu(null);
+      setCustomizeOpen(true);
+    };
+    window.addEventListener("wf:open-sidebar-customize", onOpenCustomize);
+    return () => window.removeEventListener("wf:open-sidebar-customize", onOpenCustomize);
+  }, [sidebarCollapsed, setSidebarCollapsed]);
+
+  // Close sidebar popovers cleanly when collapsing the sidebar
+  useEffect(() => {
+    if (sidebarCollapsed) {
+      setCustomizeOpen(false);
+      setNavCtxMenu(null);
+    }
+  }, [sidebarCollapsed]);
+
+  // Promote Customize Sidebar popover into native Top-Layer and clamp to viewport
+  useLayoutEffect(() => {
+    if (!customizeOpen) return;
+    const pop = customizePopRef.current;
+    if (pop && typeof (pop as any).showPopover === "function") {
+      try {
+        (pop as any).showPopover();
+      } catch {
+        // already open
+      }
+    }
+    const updatePos = () => {
+      const btnEl = customizeBtnRef.current;
+      const btnRect = btnEl?.getBoundingClientRect();
+      const asideRect = sidebarAsideRef.current?.getBoundingClientRect();
+      const navRect = sidebarNavRef.current?.getBoundingClientRect();
+      const popW = pop?.offsetWidth || 264;
+      const popH = pop?.offsetHeight || Math.min(440, window.innerHeight - 24);
+      // Floor to the expanded 264px sidebar edge so opening via Ctrl+K while expanding
+      // from the 52px collapsed rail never overlaps the sidebar during its 220ms width transition.
+      const expandedRight = (asideRect?.left ?? 0) + 264;
+      const anchorLeft = Math.max(asideRect?.right ?? 264, expandedRight) + 8;
+      const triggerVisible = Boolean(
+        btnEl &&
+          btnRect &&
+          btnRect.height > 0 &&
+          btnRect.top > 0 &&
+          btnEl.closest(".ade-collapse.is-open")
+      );
+      const anchorTop = triggerVisible
+        ? btnRect!.top - 8
+        : navRect && navRect.top > 0
+          ? navRect.top
+          : 96;
+      const left = Math.max(12, Math.min(window.innerWidth - popW - 12, Math.round(anchorLeft)));
+      const top = Math.max(12, Math.min(window.innerHeight - popH - 12, Math.round(anchorTop)));
+      setCustomizePos({ left, top });
+    };
+    updatePos();
+    const asideEl = sidebarAsideRef.current;
+    const ro =
+      asideEl && typeof ResizeObserver !== "undefined"
+        ? new ResizeObserver(() => updatePos())
+        : null;
+    if (ro && asideEl) ro.observe(asideEl);
+    window.addEventListener("resize", updatePos);
+    return () => {
+      ro?.disconnect();
+      window.removeEventListener("resize", updatePos);
+      if (pop && typeof (pop as any).hidePopover === "function") {
+        try {
+          (pop as any).hidePopover();
+        } catch {
+          // ignore
+        }
+      }
+    };
+  }, [customizeOpen]);
+
+  useEffect(() => {
+    if (!customizeOpen) return;
+    const onDown = (e: MouseEvent) => {
+      const target = e.target as Node;
+      if (customizePopRef.current?.contains(target)) return;
+      if (customizeBtnRef.current?.contains(target)) return;
+      setCustomizeOpen(false);
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        setCustomizeOpen(false);
+      }
+    };
+    document.addEventListener("mousedown", onDown);
+    document.addEventListener("keydown", onKey, true);
+    return () => {
+      document.removeEventListener("mousedown", onDown);
+      document.removeEventListener("keydown", onKey, true);
+    };
+  }, [customizeOpen]);
+
+  // Promote Sidebar Nav Context Menu into native Top-Layer
+  useLayoutEffect(() => {
+    if (!navCtxMenu) return;
+    const pop = navCtxMenuRef.current;
+    if (pop && typeof (pop as any).showPopover === "function") {
+      try {
+        (pop as any).showPopover();
+      } catch {
+        // already open
+      }
+    }
+    return () => {
+      if (pop && typeof (pop as any).hidePopover === "function") {
+        try {
+          (pop as any).hidePopover();
+        } catch {
+          // ignore
+        }
+      }
+    };
+  }, [navCtxMenu]);
+
+  useEffect(() => {
+    if (!navCtxMenu) return;
+    const onDown = (e: MouseEvent) => {
+      const target = e.target as Node;
+      if (navCtxMenuRef.current?.contains(target)) return;
+      setNavCtxMenu(null);
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        setNavCtxMenu(null);
+      }
+    };
+    document.addEventListener("mousedown", onDown);
+    document.addEventListener("keydown", onKey, true);
+    return () => {
+      document.removeEventListener("mousedown", onDown);
+      document.removeEventListener("keydown", onKey, true);
+    };
+  }, [navCtxMenu]);
+
+  interface SidebarNavEntry {
+    itemId: string;
+    kind: "builtin" | "plugin";
+    builtinId?: ConfigurableBuiltinTab;
+    pluginId?: string;
+    plugin?: (typeof workbenchPlugins)[number];
+    tabKey: StudioTab;
+    label: string;
+    title: string;
+    configuredPlacement: SidebarItemPlacement;
+    effectivePlacement: SidebarItemPlacement;
+    forcedByL2: boolean;
+  }
+
+  const getBuiltinLabel = useCallback(
+    (tab: ConfigurableBuiltinTab): string => {
+      switch (tab) {
+        case "inbox":
+          return t("nav.inbox");
+        case "plugins":
+          return t("nav.plugins");
+        case "studio":
+          return t("nav.studio");
+        case "programs":
+          return t("nav.programs");
+        case "history":
+          return t("nav.history");
+        case "bots":
+          return t("nav.bots");
+        case "memory":
+          return t("nav.memory");
+      }
+    },
+    [t]
+  );
+
+  const renderBuiltinIcon = (tab: ConfigurableBuiltinTab, size: number): React.ReactNode => {
+    switch (tab) {
+      case "inbox":
+        return <Inbox size={size} />;
+      case "plugins":
+        return <Blocks size={size} />;
+      case "studio":
+        return <Workflow size={size} />;
+      case "programs":
+        return <Layers size={size} />;
+      case "history":
+        return <History size={size} />;
+      case "bots":
+        return <Bot size={size} />;
+      case "memory":
+        return <Brain size={size} />;
+    }
+  };
+
+  const sidebarNavEntries = useMemo<SidebarNavEntry[]>(() => {
+    const pluginsByAnchor = new Map<PluginNavPlacement, typeof workbenchPlugins>();
+    for (const p of workbenchPlugins) {
+      const anchor = (p.ui?.nav_after || "programs") as PluginNavPlacement;
+      const list = pluginsByAnchor.get(anchor);
+      if (list) list.push(p);
+      else pluginsByAnchor.set(anchor, [p]);
+    }
+
+    const out: SidebarNavEntry[] = [];
+    const pushPluginsForAnchor = (anchor: PluginNavPlacement) => {
+      const list = pluginsByAnchor.get(anchor);
+      if (!list) return;
+      for (const p of list) {
+        const pid = p.tool_id || p.id || "";
+        if (!pid) continue;
+        const tabKey = makePluginWorkbenchTab(pid);
+        const navLabel = (p.ui?.nav_label || p.label || pid).trim();
+        const defaultInFocusMore = anchor !== "inbox";
+        const configured = resolveSidebarItemPlacement(
+          tabKey,
+          sidebarMode,
+          sidebarItemPlacement,
+          defaultInFocusMore
+        );
+        out.push({
+          itemId: tabKey,
+          kind: "plugin",
+          pluginId: pid,
+          plugin: p,
+          tabKey,
+          label: navLabel,
+          title: p.description || navLabel,
+          configuredPlacement: configured,
+          effectivePlacement: configured,
+          forcedByL2: false,
+        });
+      }
+    };
+
+    for (const tab of CONFIGURABLE_BUILTIN_TABS) {
+      const configured = resolveSidebarItemPlacement(tab, sidebarMode, sidebarItemPlacement);
+      const forcedByL2 = tab === "inbox" && inboxCount > 0 && configured !== "top";
+      const effective: SidebarItemPlacement = tab === "inbox" && inboxCount > 0 ? "top" : configured;
+      const label = getBuiltinLabel(tab);
+      const title =
+        tab === "plugins"
+          ? pick(
+              `${availableProviders} 个真实 ACP 引擎可用 · ${onlinePlugins}/${plugins.length} 个外部插件在线`,
+              `${availableProviders} ACP engines available · ${onlinePlugins}/${plugins.length} external plugins online`
+            )
+          : tab === "inbox" && inboxCount > 0
+            ? `${label} (${inboxCount})`
+            : label;
+      out.push({
+        itemId: tab,
+        kind: "builtin",
+        builtinId: tab,
+        tabKey: tab,
+        label,
+        title,
+        configuredPlacement: configured,
+        effectivePlacement: effective,
+        forcedByL2,
+      });
+      pushPluginsForAnchor(tab as PluginNavPlacement);
+    }
+
+    return out;
+  }, [
+    availableProviders,
+    getBuiltinLabel,
+    inboxCount,
+    onlinePlugins,
+    pick,
+    plugins.length,
+    sidebarItemPlacement,
+    sidebarMode,
+    workbenchPlugins,
+  ]);
+
+  const memoryNavEntry = useMemo(
+    () => sidebarNavEntries.find((e) => e.itemId === "memory") || null,
+    [sidebarNavEntries]
+  );
+  const showFooterMemoryChip =
+    sidebarMode === "full" && memoryNavEntry?.effectivePlacement === "top";
+
+  const topNavEntries = useMemo(
+    () =>
+      sidebarNavEntries.filter(
+        (e) => e.effectivePlacement === "top" && !(e.itemId === "memory" && showFooterMemoryChip)
+      ),
+    [sidebarNavEntries, showFooterMemoryChip]
+  );
+
+  const moreNavEntries = useMemo(
+    () => sidebarNavEntries.filter((e) => e.effectivePlacement === "more"),
+    [sidebarNavEntries]
+  );
+
+  const railNavEntries = useMemo(
+    () => sidebarNavEntries.filter((e) => e.effectivePlacement !== "hidden"),
+    [sidebarNavEntries]
+  );
+
+  const activeMoreLabel = useMemo(() => {
+    const matched = moreNavEntries.find((e) => e.tabKey === activeTab);
+    return matched ? matched.label : null;
+  }, [activeTab, moreNavEntries]);
+
+  // When navigating (e.g. via Ctrl+K) into an item folded inside "更多工作台", auto-expand so active item is visible.
+  useEffect(() => {
+    if (activeMoreLabel) {
+      setFocusMoreOpen(true);
+    }
+  }, [activeMoreLabel]);
+
+  const openNavContextMenu = (e: React.MouseEvent, entry: SidebarNavEntry) => {
+    e.preventDefault();
+    e.stopPropagation();
+    setMenuState(null);
+    setProjectMenuState(null);
+    const menuW = 204;
+    const menuH = 168;
+    setNavCtxMenu({
+      itemId: entry.itemId,
+      label: entry.label,
+      configuredPlacement: entry.configuredPlacement,
+      isInbox: entry.itemId === "inbox",
+      x: Math.max(8, Math.min(e.clientX, window.innerWidth - menuW - 8)),
+      y: Math.max(8, Math.min(e.clientY, window.innerHeight - menuH - 8)),
+    });
+  };
+
+  const renderExpandedNavEntry = (entry: SidebarNavEntry) => {
+    if (entry.kind === "plugin" && entry.plugin && entry.pluginId) {
+      const pid = entry.pluginId;
       const rawBadge = workbenchBadges[pid];
       const badgeVal =
         rawBadge !== undefined && rawBadge !== null && String(rawBadge) !== ""
@@ -861,43 +1226,99 @@ export const AppSidebar: React.FC<AppSidebarProps> = ({ theme, onToggleTheme, on
           : pid === "project-mode"
             ? projects.length
             : null;
-      if (collapsed) {
-        return (
-          <button
-            key={tabKey}
-            type="button"
-            className={`ade-icon-btn ${activeTab === tabKey ? "active" : ""}`}
-            title={navLabel}
-            tabIndex={sidebarCollapsed ? 0 : -1}
-            onClick={() => setActiveTab(tabKey)}
-          >
-            {renderWorkbenchIcon(p.ui?.nav_icon, 16)}
-          </button>
-        );
-      }
       return (
         <button
-          key={tabKey}
+          key={entry.itemId}
           type="button"
-          className={`ade-nav-item ${activeTab === tabKey ? "active" : ""}`}
+          className={`ade-nav-item ${activeTab === entry.tabKey ? "active" : ""}`}
           data-testid={`sidebar-nav-plugin-${pid}`}
-          title={p.description || navLabel}
-          onClick={() => setActiveTab(tabKey)}
+          title={entry.title}
+          onClick={() => setActiveTab(entry.tabKey)}
+          onContextMenu={(e) => openNavContextMenu(e, entry)}
         >
-          {renderWorkbenchIcon(p.ui?.nav_icon, 14)}
+          {renderWorkbenchIcon(entry.plugin.ui?.nav_icon, 14)}
           <span style={{ minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-            {navLabel}
+            {entry.label}
           </span>
           {badgeVal !== null && badgeVal !== undefined && String(badgeVal) !== "" && (
             <span className="ade-nav-count mono">{badgeVal}</span>
           )}
         </button>
       );
-    });
+    }
+
+    const tab = entry.builtinId!;
+    let badge: React.ReactNode = null;
+    if (tab === "inbox") {
+      badge = inboxCount > 0 ? <span className="ade-nav-pill amber mono">{inboxCount}</span> : null;
+    } else if (tab === "studio") {
+      badge = <span className="ade-nav-count mono">{workflowsCount}</span>;
+    } else if (tab === "programs") {
+      badge = <span className="ade-nav-count mono">{programsCount}</span>;
+    } else if (tab === "history") {
+      badge = <span className="ade-nav-count mono">{(runsTotal || runs.length) + botFeed.length}</span>;
+    } else if (tab === "bots") {
+      badge = <span className="ade-nav-count mono">{botsCount}</span>;
+    } else if (tab === "plugins") {
+      badge = (
+        <span className="ade-nav-count mono">
+          {onlinePlugins > 0 ? `${availableProviders}+${onlinePlugins}` : `${availableProviders}`}
+        </span>
+      );
+    }
+
+    return (
+      <button
+        key={entry.itemId}
+        type="button"
+        className={`ade-nav-item ${activeTab === entry.tabKey ? "active" : ""}`}
+        data-testid={`sidebar-nav-${tab}`}
+        title={entry.title}
+        onClick={() => setActiveTab(entry.tabKey)}
+        onContextMenu={(e) => openNavContextMenu(e, entry)}
+      >
+        {renderBuiltinIcon(tab, 14)}
+        <span>{entry.label}</span>
+        {badge}
+      </button>
+    );
+  };
+
+  const renderCollapsedRailEntry = (entry: SidebarNavEntry) => {
+    if (entry.kind === "plugin" && entry.plugin && entry.pluginId) {
+      return (
+        <button
+          key={entry.itemId}
+          type="button"
+          className={`ade-icon-btn ${activeTab === entry.tabKey ? "active" : ""}`}
+          data-testid={`sidebar-rail-plugin-${entry.pluginId}`}
+          title={entry.label}
+          tabIndex={sidebarCollapsed ? 0 : -1}
+          onClick={() => setActiveTab(entry.tabKey)}
+        >
+          {renderWorkbenchIcon(entry.plugin.ui?.nav_icon, 16)}
+        </button>
+      );
+    }
+    const tab = entry.builtinId!;
+    return (
+      <button
+        key={entry.itemId}
+        type="button"
+        className={`ade-icon-btn ${activeTab === entry.tabKey ? "active" : ""}`}
+        data-testid={`sidebar-rail-${tab}`}
+        title={entry.title}
+        tabIndex={sidebarCollapsed ? 0 : -1}
+        onClick={() => setActiveTab(entry.tabKey)}
+      >
+        {renderBuiltinIcon(tab, 16)}
+        {tab === "inbox" && inboxCount > 0 && <span className="ade-icon-badge">{inboxCount}</span>}
+      </button>
+    );
   };
 
   return (
-    <aside className={`ade-sidebar ${sidebarCollapsed ? "collapsed" : ""}`}>
+    <aside ref={sidebarAsideRef} className={`ade-sidebar ${sidebarCollapsed ? "collapsed" : ""}`}>
       {/* Collapsed Icon Rail Layer */}
       <div
         className="ade-sidebar-collapsed-layer"
@@ -937,78 +1358,8 @@ export const AppSidebar: React.FC<AppSidebarProps> = ({ theme, onToggleTheme, on
           </button>
         </div>
 
-        <nav className="ade-rail-icons">
-          <button
-            type="button"
-            className={`ade-icon-btn ${activeTab === "inbox" ? "active" : ""}`}
-            title={`${t("nav.inbox")}${inboxCount ? ` (${inboxCount})` : ""}`}
-            tabIndex={sidebarCollapsed ? 0 : -1}
-            onClick={() => setActiveTab("inbox")}
-          >
-            <Inbox size={16} />
-            {inboxCount > 0 && <span className="ade-icon-badge">{inboxCount}</span>}
-          </button>
-          {renderWorkbenchPluginItems("inbox", true)}
-          <button
-            type="button"
-            className={`ade-icon-btn ${activeTab === "studio" ? "active" : ""}`}
-            title={t("nav.studio")}
-            tabIndex={sidebarCollapsed ? 0 : -1}
-            onClick={() => setActiveTab("studio")}
-          >
-            <Workflow size={16} />
-          </button>
-          {renderWorkbenchPluginItems("studio", true)}
-          <button
-            type="button"
-            className={`ade-icon-btn ${activeTab === "programs" ? "active" : ""}`}
-            title={t("nav.programs")}
-            tabIndex={sidebarCollapsed ? 0 : -1}
-            onClick={() => setActiveTab("programs")}
-          >
-            <Layers size={16} />
-          </button>
-          {renderWorkbenchPluginItems("programs", true)}
-          <button
-            type="button"
-            className={`ade-icon-btn ${activeTab === "history" ? "active" : ""}`}
-            title={t("nav.history")}
-            tabIndex={sidebarCollapsed ? 0 : -1}
-            onClick={() => setActiveTab("history")}
-          >
-            <History size={16} />
-          </button>
-          {renderWorkbenchPluginItems("history", true)}
-          <button
-            type="button"
-            className={`ade-icon-btn ${activeTab === "bots" ? "active" : ""}`}
-            title={t("nav.bots")}
-            tabIndex={sidebarCollapsed ? 0 : -1}
-            onClick={() => setActiveTab("bots")}
-          >
-            <Bot size={16} />
-          </button>
-          {renderWorkbenchPluginItems("bots", true)}
-          <button
-            type="button"
-            className={`ade-icon-btn ${activeTab === "plugins" ? "active" : ""}`}
-            title={t("nav.plugins")}
-            tabIndex={sidebarCollapsed ? 0 : -1}
-            onClick={() => setActiveTab("plugins")}
-          >
-            <Blocks size={16} />
-          </button>
-          {renderWorkbenchPluginItems("plugins", true)}
-          <button
-            type="button"
-            className={`ade-icon-btn ${activeTab === "memory" ? "active" : ""}`}
-            title={t("nav.memory")}
-            tabIndex={sidebarCollapsed ? 0 : -1}
-            onClick={() => setActiveTab("memory")}
-          >
-            <Brain size={16} />
-          </button>
-          {renderWorkbenchPluginItems("memory", true)}
+        <nav className="ade-rail-icons" data-testid="sidebar-collapsed-rail">
+          {railNavEntries.map((entry) => renderCollapsedRailEntry(entry))}
         </nav>
 
         <div className="ade-sidebar-bottom collapsed">
@@ -1112,8 +1463,8 @@ export const AppSidebar: React.FC<AppSidebarProps> = ({ theme, onToggleTheme, on
             <button
               type="button"
               className="ade-icon-btn sm ade-top-search-btn"
-              title="全局搜索 (Ctrl+K)"
-              aria-label="全局搜索 (Ctrl+K)"
+              title={`${t("nav.quickSearch")} (Ctrl+K)`}
+              aria-label={`${t("nav.quickSearch")} (Ctrl+K)`}
               onClick={onOpenQuickSearch}
             >
               <Search size={14} />
@@ -1121,7 +1472,7 @@ export const AppSidebar: React.FC<AppSidebarProps> = ({ theme, onToggleTheme, on
             <button
               type="button"
               className="ade-icon-btn sm ade-sidebar-toggle-btn"
-              title="收起侧边栏"
+              title={t("nav.collapseSidebar")}
               tabIndex={sidebarCollapsed ? -1 : 0}
               onClick={() => setSidebarCollapsed(true)}
             >
@@ -1148,140 +1499,101 @@ export const AppSidebar: React.FC<AppSidebarProps> = ({ theme, onToggleTheme, on
 
         {/* 3. Primary Navigation */}
         <nav
+          ref={sidebarNavRef}
           className={`ade-nav-section ${sidebarMode === "focus" ? "is-focus-mode" : ""}`}
           aria-label={pick("主导航", "Primary Navigation")}
           data-testid="sidebar-primary-nav"
           data-sidebar-mode={sidebarMode}
         >
-          <button
-            type="button"
-            className={`ade-nav-item ${activeTab === "inbox" ? "active" : ""}`}
-            onClick={() => setActiveTab("inbox")}
-          >
-            <Inbox size={14} />
-            <span>{t("nav.inbox")}</span>
-            {inboxCount > 0 && <span className="ade-nav-pill amber mono">{inboxCount}</span>}
-          </button>
-          {renderWorkbenchPluginItems("inbox", false)}
+          {topNavEntries.map((entry) => renderExpandedNavEntry(entry))}
 
           <SmoothCollapse
-            open={sidebarMode === "focus"}
+            open={sidebarMode === "focus" || moreNavEntries.length > 0}
             durationMs={210}
             keepMounted
             className="ade-nav-more-toggle-collapse"
           >
-            <button
-              type="button"
-              className={`ade-nav-item ade-nav-more-toggle ${focusMoreOpen ? "is-open" : ""} ${
-                activeFoldableLabel ? "is-active-child" : ""
-              }`}
-              aria-expanded={focusMoreOpen}
-              data-testid="sidebar-more-toggle"
-              onClick={() => setFocusMoreOpen((v) => !v)}
-            >
-              <LayoutGrid size={14} />
-              <span className="ade-nav-more-label">{t("nav.moreWorkbench")}</span>
-              {!focusMoreOpen && activeFoldableLabel && (
-                <span className="ade-nav-more-active-pill" title={activeFoldableLabel}>
-                  {activeFoldableLabel}
-                </span>
+            <div className={`ade-nav-more-row ${moreNavEntries.length === 0 ? "is-empty" : ""}`}>
+              {moreNavEntries.length > 0 ? (
+                <>
+                  <button
+                    type="button"
+                    className={`ade-nav-item ade-nav-more-toggle ${focusMoreOpen ? "is-open" : ""} ${
+                      activeMoreLabel ? "is-active-child" : ""
+                    }`}
+                    aria-expanded={focusMoreOpen}
+                    data-testid="sidebar-more-toggle"
+                    onClick={() => setFocusMoreOpen((v) => !v)}
+                  >
+                    <LayoutGrid size={14} />
+                    <span className="ade-nav-more-label">{t("nav.moreWorkbench")}</span>
+                    {!focusMoreOpen && activeMoreLabel && (
+                      <span className="ade-nav-more-active-pill" title={activeMoreLabel}>
+                        {activeMoreLabel}
+                      </span>
+                    )}
+                    {!focusMoreOpen && !activeMoreLabel && locksCount > 0 && (
+                      <span
+                        className="ade-nav-pill mono"
+                        title={pick(`${locksCount} 项活跃资源锁`, `${locksCount} active resource locks`)}
+                      >
+                        {locksCount}
+                      </span>
+                    )}
+                    <ChevronDown size={13} className={`ade-nav-more-chevron ${focusMoreOpen ? "is-open" : ""}`} />
+                  </button>
+                  <button
+                    ref={customizeBtnRef}
+                    type="button"
+                    className={`ade-nav-more-cust-btn ${customizeOpen ? "active" : ""}`}
+                    data-testid="sidebar-customize-btn"
+                    aria-haspopup="dialog"
+                    aria-expanded={customizeOpen}
+                    title={t("nav.customizeSidebar")}
+                    aria-label={t("nav.customizeSidebar")}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setNavCtxMenu(null);
+                      setCustomizeOpen((v) => !v);
+                    }}
+                  >
+                    <SlidersHorizontal size={12.5} />
+                  </button>
+                </>
+              ) : (
+                <button
+                  ref={customizeBtnRef}
+                  type="button"
+                  className={`ade-nav-item ade-nav-more-toggle ade-nav-more-empty-btn ${customizeOpen ? "active" : ""}`}
+                  data-testid="sidebar-customize-btn"
+                  aria-haspopup="dialog"
+                  aria-expanded={customizeOpen}
+                  title={t("nav.customizeSidebar")}
+                  aria-label={t("nav.customizeSidebar")}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setNavCtxMenu(null);
+                    setCustomizeOpen((v) => !v);
+                  }}
+                >
+                  <SlidersHorizontal size={13} />
+                  <span className="ade-nav-more-label">{t("nav.customizeSidebar")}</span>
+                </button>
               )}
-              {!focusMoreOpen && !activeFoldableLabel && locksCount > 0 && (
-                <span className="ade-nav-pill mono" title={pick(`${locksCount} 项活跃资源锁`, `${locksCount} active resource locks`)}>
-                  {locksCount}
-                </span>
-              )}
-              <ChevronDown size={13} className={`ade-nav-more-chevron ${focusMoreOpen ? "is-open" : ""}`} />
-            </button>
+            </div>
           </SmoothCollapse>
 
           <SmoothCollapse
-            open={sidebarMode === "full" || focusMoreOpen}
+            open={moreNavEntries.length > 0 && focusMoreOpen}
             durationMs={220}
             keepMounted
             className="ade-nav-more-collapse"
           >
             <div
-              className={`ade-nav-more-list ${sidebarMode === "full" ? "is-full-flat" : ""}`}
+              className="ade-nav-more-list"
               data-testid="sidebar-more-list"
             >
-              <button
-                type="button"
-                className={`ade-nav-item ${activeTab === "studio" ? "active" : ""}`}
-                onClick={() => setActiveTab("studio")}
-              >
-                <Workflow size={14} />
-                <span>{t("nav.studio")}</span>
-                <span className="ade-nav-count mono">{workflowsCount}</span>
-              </button>
-              {renderWorkbenchPluginItems("studio", false)}
-
-              <button
-                type="button"
-                className={`ade-nav-item ${activeTab === "programs" ? "active" : ""}`}
-                onClick={() => setActiveTab("programs")}
-              >
-                <Layers size={14} />
-                <span>{t("nav.programs")}</span>
-                <span className="ade-nav-count mono">{programsCount}</span>
-              </button>
-              {renderWorkbenchPluginItems("programs", false)}
-
-              <button
-                type="button"
-                className={`ade-nav-item ${activeTab === "history" ? "active" : ""}`}
-                onClick={() => setActiveTab("history")}
-              >
-                <History size={14} />
-                <span>{t("nav.history")}</span>
-                <span className="ade-nav-count mono">{(runsTotal || runs.length) + botFeed.length}</span>
-              </button>
-              {renderWorkbenchPluginItems("history", false)}
-
-              <button
-                type="button"
-                className={`ade-nav-item ${activeTab === "bots" ? "active" : ""}`}
-                onClick={() => setActiveTab("bots")}
-              >
-                <Bot size={14} />
-                <span>{t("nav.bots")}</span>
-                <span className="ade-nav-count mono">{botsCount}</span>
-              </button>
-              {renderWorkbenchPluginItems("bots", false)}
-
-              <button
-                type="button"
-                className={`ade-nav-item ${activeTab === "plugins" ? "active" : ""}`}
-                title={pick(
-                  `${availableProviders} 个真实 ACP 引擎可用 · ${onlinePlugins}/${plugins.length} 个外部插件在线`,
-                  `${availableProviders} ACP engines available · ${onlinePlugins}/${plugins.length} external plugins online`
-                )}
-                onClick={() => setActiveTab("plugins")}
-              >
-                <Blocks size={14} />
-                <span>{t("nav.plugins")}</span>
-                <span className="ade-nav-count mono">
-                  {onlinePlugins > 0 ? `${availableProviders}+${onlinePlugins}` : `${availableProviders}`}
-                </span>
-              </button>
-              {renderWorkbenchPluginItems("plugins", false)}
-
-              <SmoothCollapse
-                open={sidebarMode === "focus"}
-                durationMs={200}
-                keepMounted
-                className="ade-nav-memory-collapse"
-              >
-                <button
-                  type="button"
-                  className={`ade-nav-item ${activeTab === "memory" ? "active" : ""}`}
-                  onClick={() => setActiveTab("memory")}
-                >
-                  <Brain size={14} />
-                  <span>{t("nav.memory")}</span>
-                </button>
-              </SmoothCollapse>
-              {renderWorkbenchPluginItems("memory", false)}
+              {moreNavEntries.map((entry) => renderExpandedNavEntry(entry))}
             </div>
           </SmoothCollapse>
         </nav>
@@ -1496,8 +1808,8 @@ export const AppSidebar: React.FC<AppSidebarProps> = ({ theme, onToggleTheme, on
             </div>
 
             {/* Part B: Pinned Workflows & Bots (Calm Single-Row List) */}
-            {(bots.length > 0 || workflows.length > 0) && (
-              <div className="ade-pin-section">
+            {showPinnedSection && (bots.length > 0 || workflows.length > 0) && (
+              <div className="ade-pin-section" data-testid="sidebar-pinned-section">
                 <div className="ade-section-head ade-pin-head">
                   <button
                     type="button"
@@ -1856,16 +2168,20 @@ export const AppSidebar: React.FC<AppSidebarProps> = ({ theme, onToggleTheme, on
 
         {/* 5. Compact System Footer: Clean Row + Utility Bar */}
         <div className="ade-sidebar-bottom">
-          <div className={`ade-sys-grid ${sidebarMode === "focus" ? "is-single" : ""}`}>
+          <div className={`ade-sys-grid ${!showFooterMemoryChip ? "is-single" : ""}`}>
             <div
-              className={`ade-sys-memory-slot ${sidebarMode === "focus" ? "is-hidden" : ""}`}
-              aria-hidden={sidebarMode === "focus"}
+              className={`ade-sys-memory-slot ${!showFooterMemoryChip ? "is-hidden" : ""}`}
+              aria-hidden={!showFooterMemoryChip}
             >
               <button
                 type="button"
                 className={`ade-sys-chip ${activeTab === "memory" ? "active" : ""}`}
-                tabIndex={sidebarMode === "focus" ? -1 : 0}
+                data-testid="sidebar-footer-memory"
+                tabIndex={!showFooterMemoryChip ? -1 : 0}
                 onClick={() => setActiveTab("memory")}
+                onContextMenu={(e) => {
+                  if (memoryNavEntry) openNavContextMenu(e, memoryNavEntry);
+                }}
               >
                 <Brain size={13.5} />
                 <span>{t("nav.memory")}</span>
@@ -2023,6 +2339,310 @@ export const AppSidebar: React.FC<AppSidebarProps> = ({ theme, onToggleTheme, on
           </div>
         </div>
       </div>
+
+      {/* Top-Layer Customize Workbenches Popover (Scheme 1: Pill + Eye) */}
+      {customizeOpen &&
+        typeof document !== "undefined" &&
+        createPortal(
+          <div
+            ref={customizePopRef}
+            {...({ popover: "manual" } as Record<string, string>)}
+            role="dialog"
+            aria-label={t("nav.customizeSidebar")}
+            data-testid="sidebar-customize-popover"
+            className="ade-sidebar-cust-popover"
+            style={{ left: customizePos.left, top: customizePos.top }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="ade-cust-head">
+              <h3 className="ade-cust-title">{t("nav.customizeSidebar")}</h3>
+              <button
+                type="button"
+                className={`ade-cust-reset-btn ${hasCustomSidebarOverrides ? "has-changes" : ""}`}
+                data-testid="sidebar-customize-reset-btn"
+                disabled={!hasCustomSidebarOverrides}
+                onClick={handleResetSidebarCustomization}
+              >
+                {t("nav.customizeReset")}
+              </button>
+            </div>
+
+            <div className="ade-cust-scroll">
+              <div className="ade-cust-list">
+                {sidebarNavEntries
+                  .filter((e) => e.kind === "builtin")
+                  .map((entry) => {
+                    const tab = entry.builtinId!;
+                    const cur = entry.configuredPlacement;
+                    const isHidden = cur === "hidden";
+                    const pillLabel =
+                      cur === "top"
+                        ? t("nav.placeTopPill")
+                        : cur === "more"
+                          ? t("nav.placeMorePill")
+                          : t("nav.placeHiddenPill");
+                    const pillTitle =
+                      cur === "top"
+                        ? t("nav.placeMore")
+                        : cur === "more"
+                          ? t("nav.placeTop")
+                          : t("nav.customizeShowTip");
+                    return (
+                      <div
+                        key={entry.itemId}
+                        className={`ade-cust-row ${isHidden ? "is-hidden" : ""}`}
+                        data-testid={`sidebar-cust-row-${tab}`}
+                      >
+                        <div className="ade-cust-row-main">
+                          <span className="ade-cust-row-ico" aria-hidden="true">
+                            {renderBuiltinIcon(tab, 13)}
+                          </span>
+                          <div className="ade-cust-row-text">
+                            <div className="ade-cust-row-name-line">
+                              <span className="ade-cust-row-name" title={entry.label}>
+                                {entry.label}
+                              </span>
+                            </div>
+                            {tab === "inbox" && cur !== "top" && (
+                              <span className="ade-cust-row-sub" title={t("nav.customizeInboxL2Hint")}>
+                                {t("nav.customizeInboxL2Hint")}
+                              </span>
+                            )}
+                          </div>
+                        </div>
+                        <div className="ade-cust-row-controls">
+                          <button
+                            type="button"
+                            className={`ade-cust-pill is-${cur}`}
+                            data-testid={`sidebar-cust-pill-${tab}`}
+                            title={pillTitle}
+                            aria-label={`${entry.label}: ${pillLabel}`}
+                            onClick={() => {
+                              if (isHidden) {
+                                handleRestoreItemVisible(entry.itemId);
+                              } else {
+                                handleSetItemPlacement(entry.itemId, cur === "top" ? "more" : "top");
+                              }
+                            }}
+                          >
+                            {pillLabel}
+                          </button>
+                          <button
+                            type="button"
+                            className={`ade-cust-eye-btn ${isHidden ? "is-hidden" : ""}`}
+                            data-testid={`sidebar-cust-eye-${tab}`}
+                            aria-pressed={isHidden}
+                            title={isHidden ? t("nav.customizeShowTip") : t("nav.customizeHideTip")}
+                            aria-label={`${entry.label}: ${isHidden ? t("nav.customizeShowTip") : t("nav.customizeHideTip")}`}
+                            onClick={() => {
+                              if (isHidden) {
+                                handleRestoreItemVisible(entry.itemId);
+                              } else {
+                                handleSetItemPlacement(entry.itemId, "hidden");
+                              }
+                            }}
+                          >
+                            {isHidden ? <EyeOff size={12.5} /> : <Eye size={12.5} />}
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+              </div>
+
+              {workbenchPlugins.length > 0 && (
+                <>
+                  <div className="ade-cust-sep" />
+                  <div className="ade-cust-list">
+                    <div className="ade-cust-group-label">{t("nav.customizePlugins")}</div>
+                    {sidebarNavEntries
+                      .filter((e) => e.kind === "plugin" && e.pluginId && e.plugin)
+                      .map((entry) => {
+                        const pid = entry.pluginId!;
+                        const cur = entry.configuredPlacement;
+                        const isHidden = cur === "hidden";
+                        const pillLabel =
+                          cur === "top"
+                            ? t("nav.placeTopPill")
+                            : cur === "more"
+                              ? t("nav.placeMorePill")
+                              : t("nav.placeHiddenPill");
+                        const pillTitle =
+                          cur === "top"
+                            ? t("nav.placeMore")
+                            : cur === "more"
+                              ? t("nav.placeTop")
+                              : t("nav.customizeShowTip");
+                        return (
+                          <div
+                            key={entry.itemId}
+                            className={`ade-cust-row ${isHidden ? "is-hidden" : ""}`}
+                            data-testid={`sidebar-cust-row-plugin-${pid}`}
+                          >
+                            <div className="ade-cust-row-main">
+                              <span className="ade-cust-row-ico" aria-hidden="true">
+                                {renderWorkbenchIcon(entry.plugin!.ui?.nav_icon, 13)}
+                              </span>
+                              <div className="ade-cust-row-text">
+                                <div className="ade-cust-row-name-line">
+                                  <span className="ade-cust-row-name" title={entry.label}>
+                                    {entry.label}
+                                  </span>
+                                  <span className="ade-cust-plugin-tag">{t("nav.customizePluginTag")}</span>
+                                </div>
+                              </div>
+                            </div>
+                            <div className="ade-cust-row-controls">
+                              <button
+                                type="button"
+                                className={`ade-cust-pill is-${cur}`}
+                                data-testid={`sidebar-cust-pill-plugin-${pid}`}
+                                title={pillTitle}
+                                aria-label={`${entry.label}: ${pillLabel}`}
+                                onClick={() => {
+                                  if (isHidden) {
+                                    handleRestoreItemVisible(entry.itemId);
+                                  } else {
+                                    handleSetItemPlacement(entry.itemId, cur === "top" ? "more" : "top");
+                                  }
+                                }}
+                              >
+                                {pillLabel}
+                              </button>
+                              <button
+                                type="button"
+                                className={`ade-cust-eye-btn ${isHidden ? "is-hidden" : ""}`}
+                                data-testid={`sidebar-cust-eye-plugin-${pid}`}
+                                aria-pressed={isHidden}
+                                title={isHidden ? t("nav.customizeShowTip") : t("nav.customizeHideTip")}
+                                aria-label={`${entry.label}: ${isHidden ? t("nav.customizeShowTip") : t("nav.customizeHideTip")}`}
+                                onClick={() => {
+                                  if (isHidden) {
+                                    handleRestoreItemVisible(entry.itemId);
+                                  } else {
+                                    handleSetItemPlacement(entry.itemId, "hidden");
+                                  }
+                                }}
+                              >
+                                {isHidden ? <EyeOff size={12.5} /> : <Eye size={12.5} />}
+                              </button>
+                            </div>
+                          </div>
+                        );
+                      })}
+                  </div>
+                </>
+              )}
+            </div>
+
+            <div className="ade-cust-sep" />
+
+            <div
+              className="ade-cust-switch-row"
+              onClick={handleToggleShowPinnedSection}
+            >
+              <span className="ade-cust-row-name">{t("nav.customizeShowPinned")}</span>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={showPinnedSection}
+                aria-label={t("nav.customizeShowPinned")}
+                data-testid="sidebar-toggle-pinned-section"
+                className={`ade-mini-switch ${showPinnedSection ? "on" : ""}`}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  handleToggleShowPinnedSection();
+                }}
+              >
+                <span className="ade-mini-switch-thumb" />
+              </button>
+            </div>
+          </div>,
+          document.body
+        )}
+
+      {/* Top-Layer Quick Right-Click Context Menu for Sidebar Nav Items */}
+      {navCtxMenu &&
+        typeof document !== "undefined" &&
+        createPortal(
+          <div
+            ref={navCtxMenuRef}
+            {...({ popover: "manual" } as Record<string, string>)}
+            role="menu"
+            aria-label={navCtxMenu.label}
+            data-testid="sidebar-nav-context-menu"
+            className="ade-nav-ctx-menu"
+            style={{ left: navCtxMenu.x, top: navCtxMenu.y }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <button
+              type="button"
+              role="menuitemradio"
+              aria-checked={navCtxMenu.configuredPlacement === "top"}
+              className="ade-thread-menu-item"
+              data-testid="sidebar-ctx-place-top"
+              onClick={() => {
+                handleSetItemPlacement(navCtxMenu.itemId, "top");
+                setNavCtxMenu(null);
+              }}
+            >
+              <Pin size={13} />
+              <span>{t("nav.placeTop")}</span>
+              {navCtxMenu.configuredPlacement === "top" && (
+                <Check size={12.5} className="ade-nav-ctx-check" />
+              )}
+            </button>
+            <button
+              type="button"
+              role="menuitemradio"
+              aria-checked={navCtxMenu.configuredPlacement === "more"}
+              className="ade-thread-menu-item"
+              data-testid="sidebar-ctx-place-more"
+              onClick={() => {
+                handleSetItemPlacement(navCtxMenu.itemId, "more");
+                setNavCtxMenu(null);
+              }}
+            >
+              <LayoutGrid size={13} />
+              <span>{t("nav.placeMore")}</span>
+              {navCtxMenu.configuredPlacement === "more" && (
+                <Check size={12.5} className="ade-nav-ctx-check" />
+              )}
+            </button>
+            <button
+              type="button"
+              role="menuitemradio"
+              aria-checked={navCtxMenu.configuredPlacement === "hidden"}
+              className="ade-thread-menu-item"
+              data-testid="sidebar-ctx-place-hidden"
+              onClick={() => {
+                handleSetItemPlacement(navCtxMenu.itemId, "hidden");
+                setNavCtxMenu(null);
+              }}
+            >
+              <EyeOff size={13} />
+              <span>{t("nav.placeHidden")}</span>
+              {navCtxMenu.configuredPlacement === "hidden" && (
+                <Check size={12.5} className="ade-nav-ctx-check" />
+              )}
+            </button>
+            <div className="ade-thread-menu-sep" />
+            <button
+              type="button"
+              role="menuitem"
+              className="ade-thread-menu-item"
+              data-testid="sidebar-ctx-open-customize"
+              onClick={() => {
+                setNavCtxMenu(null);
+                setCustomizeOpen(true);
+              }}
+            >
+              <SlidersHorizontal size={13} />
+              <span>{t("nav.openCustomizeSidebar")}</span>
+            </button>
+          </div>,
+          document.body
+        )}
     </aside>
   );
 };

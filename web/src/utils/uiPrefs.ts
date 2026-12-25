@@ -28,9 +28,40 @@ export type HomeLayoutPreset = "classic" | "antigravity" | "codex" | "docked";
 export type TraceDisplayMode = "segmented" | "unified";
 export type CanvasEdgeStyle = "ortho" | "bezier";
 export type SidebarMode = "focus" | "full";
+export type SidebarItemPlacement = "top" | "more" | "hidden";
 export type HolidayEffectsMode = "auto" | "on" | "off";
 export type UsageMetricMode = "speed" | "total_tokens";
 export type { ResolvedLocale, UiLocaleChoice };
+
+export const DEFAULT_FOCUS_MORE_TABS: readonly string[] = [
+  "studio",
+  "programs",
+  "history",
+  "bots",
+  "memory",
+] as const;
+
+const DEFAULT_FOCUS_MORE_TAB_SET = new Set<string>(DEFAULT_FOCUS_MORE_TABS);
+
+export function resolveSidebarItemPlacement(
+  itemId: string,
+  sidebarMode: SidebarMode,
+  placementMap: Record<string, SidebarItemPlacement> | undefined | null,
+  defaultInFocusMore?: boolean
+): SidebarItemPlacement {
+  const override = placementMap?.[itemId];
+  if (override === "top" || override === "more" || override === "hidden") {
+    return override;
+  }
+  if (sidebarMode === "full") {
+    return "top";
+  }
+  const foldInFocus =
+    typeof defaultInFocusMore === "boolean"
+      ? defaultInFocusMore
+      : DEFAULT_FOCUS_MORE_TAB_SET.has(itemId);
+  return foldInFocus ? "more" : "top";
+}
 
 export interface HomeLayoutOptionMeta {
   id: HomeLayoutPreset;
@@ -145,6 +176,10 @@ export interface UiPrefs {
   sectionGuidesEnabled: boolean;
   canvasEdgeStyle: CanvasEdgeStyle;
   sidebarMode: SidebarMode;
+  /** Sparse per-item sidebar placement overrides (`tabId` or `"plugin:<id>"` -> `"top" | "more" | "hidden"`). */
+  sidebarItemPlacement: Record<string, SidebarItemPlacement>;
+  /** Whether to show the Pinned workflows/automations section in the left sidebar. */
+  showPinnedSection: boolean;
   sendShortcut: SendShortcutMode;
   busySendMode: BusySendMode;
   slowApiThresholdMs: number;
@@ -183,6 +218,8 @@ export const DEFAULT_UI_PREFS: UiPrefs = {
   sectionGuidesEnabled: true,
   canvasEdgeStyle: "ortho",
   sidebarMode: "focus",
+  sidebarItemPlacement: {},
+  showPinnedSection: true,
   sendShortcut: "enter",
   busySendMode: "queue",
   slowApiThresholdMs: 200,
@@ -211,6 +248,7 @@ const VALID_HOME_LAYOUTS = new Set<HomeLayoutPreset>(["classic", "antigravity", 
 const VALID_TRACE_DISPLAY_MODES = new Set<TraceDisplayMode>(["segmented", "unified"]);
 const VALID_EDGE_STYLES = new Set<CanvasEdgeStyle>(["ortho", "bezier"]);
 const VALID_SIDEBAR_MODES = new Set<SidebarMode>(["focus", "full"]);
+const VALID_SIDEBAR_PLACEMENTS = new Set<SidebarItemPlacement>(["top", "more", "hidden"]);
 const VALID_SEND_SHORTCUTS = new Set<SendShortcutMode>(["enter", "ctrl_enter"]);
 const VALID_BUSY_SEND_MODES = new Set<BusySendMode>(["queue", "steer"]);
 const VALID_HOLIDAY_MODES = new Set<HolidayEffectsMode>(["auto", "on", "off"]);
@@ -300,6 +338,38 @@ export function migrateUiPrefs(raw: unknown): UiPrefs {
     sidebarMode: VALID_SIDEBAR_MODES.has(parsed.sidebarMode)
       ? parsed.sidebarMode
       : DEFAULT_UI_PREFS.sidebarMode,
+    sidebarItemPlacement: (() => {
+      const out: Record<string, SidebarItemPlacement> = {};
+      if (
+        parsed?.sidebarItemPlacement &&
+        typeof parsed.sidebarItemPlacement === "object" &&
+        !Array.isArray(parsed.sidebarItemPlacement)
+      ) {
+        for (const [k, v] of Object.entries(parsed.sidebarItemPlacement as Record<string, unknown>)) {
+          const cleanKey = typeof k === "string" ? k.trim() : "";
+          if (!cleanKey) continue;
+          if (typeof v === "string" && VALID_SIDEBAR_PLACEMENTS.has(v as SidebarItemPlacement)) {
+            out[cleanKey] = v as SidebarItemPlacement;
+          }
+        }
+        return out;
+      }
+      // Transparent backward-compatible migration from legacy `sidebarFoldedTabs: string[]`
+      if (Array.isArray(parsed?.sidebarFoldedTabs)) {
+        for (const item of parsed.sidebarFoldedTabs) {
+          if (typeof item !== "string") continue;
+          const clean = item.trim();
+          if (clean) {
+            out[clean] = "more";
+          }
+        }
+      }
+      return out;
+    })(),
+    showPinnedSection:
+      typeof parsed?.showPinnedSection === "boolean"
+        ? parsed.showPinnedSection
+        : DEFAULT_UI_PREFS.showPinnedSection,
     sendShortcut: VALID_SEND_SHORTCUTS.has(parsed.sendShortcut)
       ? parsed.sendShortcut
       : DEFAULT_UI_PREFS.sendShortcut,
@@ -684,6 +754,14 @@ export function saveUiPrefs(patch: Partial<UiPrefs>): UiPrefs {
   const next: UiPrefs = {
     ...cur,
     ...patch,
+    sidebarItemPlacement:
+      patch.sidebarItemPlacement !== undefined
+        ? { ...patch.sidebarItemPlacement }
+        : { ...cur.sidebarItemPlacement },
+    showPinnedSection:
+      patch.showPinnedSection !== undefined
+        ? Boolean(patch.showPinnedSection)
+        : cur.showPinnedSection,
     notifyEvents: {
       ...cur.notifyEvents,
       ...(patch.notifyEvents || {}),

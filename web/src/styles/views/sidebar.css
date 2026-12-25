@@ -52,11 +52,6 @@
     visibility 0s linear 140ms;
 }
 
-.ade-sidebar.collapsed .ade-sidebar-expanded-layer * {
-  pointer-events: none !important;
-  visibility: hidden !important;
-}
-
 .ade-sidebar-collapsed-layer {
   position: absolute;
   inset: 0;
@@ -76,11 +71,6 @@
     opacity 100ms ease,
     transform 160ms var(--ease-out-quint, cubic-bezier(0.22, 1, 0.36, 1)),
     visibility 0s linear 110ms;
-}
-
-.ade-sidebar:not(.collapsed) .ade-sidebar-collapsed-layer * {
-  pointer-events: none !important;
-  visibility: hidden !important;
 }
 
 .ade-sidebar.collapsed .ade-sidebar-collapsed-layer {
@@ -400,6 +390,48 @@
 }
 
 /* E2: Focus mode collapsible "更多工作台" group */
+.ade-nav-more-row {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  min-width: 0;
+}
+
+.ade-nav-more-row > .ade-nav-more-toggle {
+  flex: 1;
+  min-width: 0;
+}
+
+.ade-nav-more-cust-btn {
+  width: 26px;
+  height: 26px;
+  border: none;
+  border-radius: var(--radius-xs, 6px);
+  background: transparent;
+  color: var(--text-subtle);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex-shrink: 0;
+  opacity: 0.72;
+  transition: background-color 120ms ease, color 120ms ease, opacity 120ms ease;
+}
+
+.ade-nav-more-row:hover .ade-nav-more-cust-btn,
+.ade-nav-more-cust-btn:hover,
+.ade-nav-more-cust-btn:focus-visible,
+.ade-nav-more-cust-btn.active {
+  opacity: 1;
+  color: var(--text);
+  background: var(--bg-hover);
+}
+
+.ade-nav-more-empty-btn {
+  font-size: var(--text-xs);
+  color: var(--text-subtle);
+}
+
 .ade-nav-more-toggle {
   color: var(--text-muted);
 }
@@ -483,6 +515,327 @@
 
 .ade-nav-memory-collapse .ade-nav-item {
   width: 100%;
+}
+
+/* Issue #7: Top-Layer Customize Workbenches Popover (Scheme 1: Pill + Eye) & Nav Context Menu */
+.ade-sidebar-cust-popover {
+  position: fixed;
+  inset: auto;
+  margin: 0;
+  width: 264px;
+  max-width: calc(100vw - 24px);
+  max-height: min(520px, calc(100vh - 24px));
+  padding: 10px 10px 9px;
+  border-radius: var(--radius-popover, 12px);
+  border: 1px solid var(--border-elevated, var(--border));
+  background: var(--surface-popover, var(--bg-panel));
+  box-shadow: var(--inset-highlight), var(--shadow-lg);
+  color: var(--text);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  overflow: hidden;
+}
+
+.ade-cust-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 0 2px;
+  flex-shrink: 0;
+}
+
+.ade-cust-title {
+  margin: 0;
+  font-size: 12.5px;
+  font-weight: 650;
+  color: var(--text);
+  text-wrap: balance;
+}
+
+.ade-cust-reset-btn {
+  border: 1px solid transparent;
+  background: transparent;
+  padding: 2px 6px;
+  border-radius: var(--radius-control, 6px);
+  font-size: 11px;
+  font-weight: 550;
+  line-height: 1.4;
+  white-space: nowrap;
+  flex-shrink: 0;
+  color: var(--text-muted);
+  cursor: pointer;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+
+.ade-cust-reset-btn:hover:not(:disabled) {
+  background: var(--bg-hover);
+  color: var(--text);
+}
+
+.ade-cust-reset-btn.has-changes {
+  color: var(--accent);
+}
+
+.ade-cust-reset-btn:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.ade-cust-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  scrollbar-width: thin;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.ade-cust-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.ade-cust-group-label {
+  padding: 2px 6px 3px;
+  font-size: 10.5px;
+  font-weight: 620;
+  letter-spacing: 0.03em;
+  color: var(--text-subtle);
+}
+
+.ade-cust-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 6px;
+  border-radius: var(--radius-control, 7px);
+  transition: background-color 110ms ease, opacity 120ms ease;
+}
+
+.ade-cust-row:hover {
+  background: var(--bg-hover);
+}
+
+.ade-cust-row.is-hidden {
+  opacity: 0.55;
+}
+
+.ade-cust-row.is-hidden:hover {
+  opacity: 0.88;
+}
+
+.ade-cust-row-main {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  flex: 1;
+}
+
+.ade-cust-row-ico {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--text-muted);
+  flex-shrink: 0;
+}
+
+.ade-cust-row-text {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  gap: 1px;
+}
+
+.ade-cust-row-name-line {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+
+.ade-cust-row-name {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ade-cust-row.is-hidden .ade-cust-row-name {
+  text-decoration: line-through;
+  text-decoration-color: color-mix(in srgb, var(--text-muted) 70%, transparent);
+}
+
+.ade-cust-plugin-tag {
+  padding: 2px 5px;
+  border-radius: 4px;
+  font-size: 9.5px;
+  font-weight: 560;
+  line-height: 1;
+  white-space: nowrap;
+  flex-shrink: 0;
+  background: var(--bg-hover);
+  color: var(--text-subtle);
+}
+
+.ade-cust-row-sub {
+  font-size: 10px;
+  line-height: 1.25;
+  color: var(--amber);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ade-cust-row-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.ade-cust-pill {
+  height: 20px;
+  padding: 0 8px;
+  border-radius: 999px;
+  border: 1px solid transparent;
+  font-size: 10.5px;
+  font-weight: 560;
+  line-height: 1;
+  white-space: nowrap;
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: background-color 110ms ease, color 110ms ease, border-color 110ms ease;
+}
+
+.ade-cust-pill.is-top {
+  background: var(--accent-soft);
+  color: var(--accent);
+  border-color: color-mix(in srgb, var(--accent) 22%, transparent);
+}
+
+.ade-cust-pill.is-top:hover {
+  background: color-mix(in srgb, var(--accent) 18%, transparent);
+  border-color: color-mix(in srgb, var(--accent) 36%, transparent);
+}
+
+.ade-cust-pill.is-more {
+  background: var(--bg-elevated, var(--bg-hover));
+  color: var(--text-secondary);
+  border-color: var(--border);
+}
+
+.ade-cust-pill.is-more:hover {
+  background: var(--bg-hover);
+  color: var(--text);
+  border-color: var(--border-strong, var(--border));
+}
+
+.ade-cust-pill.is-hidden {
+  background: transparent;
+  color: var(--text-muted);
+  border-style: dashed;
+  border-color: var(--border-strong, var(--border));
+}
+
+.ade-cust-pill.is-hidden:hover {
+  background: var(--bg-hover);
+  color: var(--text);
+  border-color: var(--text-muted);
+}
+
+.ade-cust-eye-btn {
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-subtle);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background-color 110ms ease, color 110ms ease;
+}
+
+.ade-cust-eye-btn:hover {
+  background: var(--bg-hover);
+  color: var(--text);
+}
+
+.ade-cust-eye-btn.is-hidden {
+  color: var(--text-muted);
+}
+
+.ade-cust-sep {
+  height: 1px;
+  background: color-mix(in srgb, var(--border) 78%, transparent);
+  margin: 0 2px;
+  flex-shrink: 0;
+}
+
+.ade-cust-switch-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 4px 6px 2px;
+  border-radius: var(--radius-control, 7px);
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background-color 110ms ease;
+}
+
+.ade-cust-switch-row:hover {
+  background: var(--bg-hover);
+}
+
+.ade-nav-ctx-menu {
+  position: fixed;
+  inset: auto;
+  margin: 0;
+  min-width: 196px;
+  padding: 4px;
+  border-radius: var(--radius-popover, 10px);
+  border: 1px solid var(--border-elevated, var(--border));
+  background: var(--surface-popover, var(--bg-panel));
+  box-shadow: var(--inset-highlight), var(--shadow-lg);
+  color: var(--text);
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.ade-nav-ctx-check {
+  margin-left: auto;
+  color: var(--accent);
+  flex-shrink: 0;
+}
+
+@media (pointer: coarse) {
+  .ade-cust-pill {
+    min-height: 28px;
+    padding: 0 10px;
+  }
+
+  .ade-cust-eye-btn {
+    width: 30px;
+    height: 30px;
+  }
 }
 
 html[data-perf-mode="lite"] .ade-nav-more-chevron,
