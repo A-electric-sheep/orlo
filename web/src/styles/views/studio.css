@@ -1240,10 +1240,10 @@
   color: inherit;
   overflow: visible;
   top: calc(var(--titlebar-h, 38px) + 12px);
-  left: 50%;
+  left: var(--wf-toast-center-x, 50%);
   transform: translateX(-50%);
   z-index: var(--z-toast, 140);
-  width: min(396px, calc(100vw - 40px));
+  width: min(396px, var(--wf-toast-max-w, calc(100vw - 40px)), calc(100vw - 40px));
   pointer-events: none;
   transition: height 320ms var(--ease-swift, cubic-bezier(0.32, 0.72, 0, 1));
 }

@@ -1,4 +1,4 @@
-import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { AlertCircle, CheckCircle2, Info, X } from "lucide-react";
 import { useRunStore, type ToastItem } from "../stores/runStore";
 
@@ -136,6 +136,106 @@ export const ToastHost: React.FC = () => {
   const stackRef = useRef<(HTMLDivElement & { showPopover?: () => void; hidePopover?: () => void }) | null>(null);
   const latestToastId = toasts.length > 0 ? toasts[toasts.length - 1].id : 0;
 
+  const syncAnchor = useCallback(() => {
+    const el = stackRef.current;
+    if (!el || typeof document === "undefined") return;
+
+    // When a full-viewport native <dialog open> modal is active, center on the viewport.
+    if (document.querySelector("dialog[open]")) {
+      el.style.setProperty("--wf-toast-center-x", "50%");
+      el.style.removeProperty("--wf-toast-max-w");
+      return;
+    }
+
+    // Otherwise align horizontally with the main workspace container (.ade-content-host), not 100vw.
+    const host = document.querySelector<HTMLElement>(".ade-content-host");
+    if (host) {
+      const rect = host.getBoundingClientRect();
+      if (rect.width > 0) {
+        const centerX = Math.round(rect.left + rect.width / 2);
+        const maxW = Math.max(220, Math.round(rect.width - 32));
+        el.style.setProperty("--wf-toast-center-x", `${centerX}px`);
+        el.style.setProperty("--wf-toast-max-w", `${maxW}px`);
+        return;
+      }
+    }
+
+    el.style.setProperty("--wf-toast-center-x", "50%");
+    el.style.removeProperty("--wf-toast-max-w");
+  }, []);
+
+  // Synchronously position before paint & showPopover() so frame 1 never jumps from 50%.
+  useLayoutEffect(() => {
+    if (toasts.length === 0) return;
+    syncAnchor();
+
+    const handleResize = () => syncAnchor();
+    window.addEventListener("resize", handleResize);
+
+    const host = document.querySelector<HTMLElement>(".ade-content-host");
+    let ro: ResizeObserver | null = null;
+    if (host && typeof ResizeObserver !== "undefined") {
+      ro = new ResizeObserver(() => syncAnchor());
+      ro.observe(host);
+    }
+
+    let mo: MutationObserver | null = null;
+    if (typeof MutationObserver !== "undefined" && document.body) {
+      const nodeContainsDialog = (node: Node): boolean =>
+        node instanceof HTMLDialogElement ||
+        (node instanceof Element && Boolean(node.querySelector("dialog")));
+
+      mo = new MutationObserver((mutations) => {
+        let touchedDialog = false;
+        let openedDialog = false;
+        for (const m of mutations) {
+          if (m.type === "attributes" && m.target instanceof HTMLDialogElement) {
+            touchedDialog = true;
+            if (m.target.open) openedDialog = true;
+          } else if (m.type === "childList") {
+            const addedDialog = [...m.addedNodes].some(nodeContainsDialog);
+            const removedDialog = [...m.removedNodes].some(nodeContainsDialog);
+            if (addedDialog || removedDialog) {
+              touchedDialog = true;
+              if (addedDialog && document.querySelector("dialog[open]")) {
+                openedDialog = true;
+              }
+            }
+          }
+        }
+        if (!touchedDialog) return;
+        syncAnchor();
+        // If a native <dialog> opened while a toast is already visible, re-promote the
+        // toast popover above the newly opened <dialog> in Chromium's Top-Layer stack.
+        if (openedDialog) {
+          const el = stackRef.current;
+          if (el && typeof el.showPopover === "function" && typeof el.hidePopover === "function") {
+            try {
+              if (el.matches(":popover-open")) {
+                el.hidePopover();
+                el.showPopover();
+              }
+            } catch {
+              // ignore
+            }
+          }
+        }
+      });
+      mo.observe(document.body, {
+        childList: true,
+        subtree: true,
+        attributes: true,
+        attributeFilter: ["open"],
+      });
+    }
+
+    return () => {
+      window.removeEventListener("resize", handleResize);
+      ro?.disconnect();
+      mo?.disconnect();
+    };
+  }, [toasts.length, latestToastId, syncAnchor]);
+
   useLayoutEffect(() => {
     const el = stackRef.current;
     if (!el || toasts.length === 0 || typeof el.showPopover !== "function") return;
@@ -161,7 +261,7 @@ export const ToastHost: React.FC = () => {
     }
   }, [toasts.length, expanded]);
 
-  const handleMeasure = React.useCallback((id: number, h: number) => {
+  const handleMeasure = useCallback((id: number, h: number) => {
     setHeights((prev) => (prev[id] === h ? prev : { ...prev, [id]: h }));
   }, []);
 
