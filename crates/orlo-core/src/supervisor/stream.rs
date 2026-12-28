@@ -1403,18 +1403,26 @@ impl SupervisorManager {
     }
 
     pub(super) fn flush_thought_buf(&self, live: &LiveSession, st: &mut LiveSessionState) {
-        if st.thought_buf.is_empty() {
+        let started_at = st.thought_started_at.take();
+        if st.thought_buf.trim().is_empty() {
+            st.thought_buf.clear();
             return;
         }
         let text = std::mem::take(&mut st.thought_buf);
         if let Some(snip) = extract_recent_rationale_snippet(&text) {
             st.last_turn_rationale = Some(snip);
         }
-        self.persist_and_emit(live, &st.record, "assistant_thought", json!({ "text": text }));
+        let payload = if let Some(ts) = started_at {
+            json!({ "text": text, "started_at": ts })
+        } else {
+            json!({ "text": text })
+        };
+        self.persist_and_emit(live, &st.record, "assistant_thought", payload);
     }
 
     pub(super) fn flush_message_buf(&self, live: &LiveSession, st: &mut LiveSessionState) {
-        if st.msg_buf.is_empty() {
+        if st.msg_buf.trim().is_empty() {
+            st.msg_buf.clear();
             return;
         }
         let text = std::mem::take(&mut st.msg_buf);
@@ -1520,6 +1528,9 @@ impl SupervisorManager {
                     st.speed_meter.record_chunk_at(&text, true, now);
                     if !st.msg_buf.is_empty() {
                         self.flush_message_buf(&live, &mut st);
+                    }
+                    if st.thought_buf.is_empty() && st.thought_started_at.is_none() {
+                        st.thought_started_at = Some(now_iso_utc());
                     }
                     st.thought_buf.push_str(&text);
                     let _ = live.stream_tx.send(json!({
@@ -1765,7 +1776,7 @@ impl SupervisorManager {
                     .cloned()
                     .unwrap_or_default();
 
-                let (tool_title, raw_kind, raw_input, policy, session_cwd) = {
+                let (tool_title, raw_kind, raw_input, policy, supervision_mode, session_cwd) = {
                     let st = live.state.lock().await;
                     let cached = st.tool_calls.get(&tc_id);
                     let title = tc_param
@@ -1791,11 +1802,70 @@ impl SupervisorManager {
                         .clone()
                         .or_else(|| st.record.cwd.clone())
                         .unwrap_or_default();
-                    (title, kind, ri, st.record.permission_policy.clone(), cwd)
+                    (
+                        title,
+                        kind,
+                        ri,
+                        st.record.permission_policy.clone(),
+                        st.record.supervision_mode.clone(),
+                        cwd,
+                    )
                 };
 
                 let tool_kind = infer_effective_tool_kind(&raw_kind, &tool_title);
                 let perm_key = permission_approval_key(&tool_kind, &tool_title);
+
+                // 0a. Hard fail-closed read-only gate for `triage` sessions (runs before hooks,
+                // session_allow_always, and policy auto-approval so write/exec tools can never pass
+                // or stall background sub-agents waiting for human approval).
+                let is_safe_wf_read_hint = normalize_wf_tool_name(&tool_title)
+                    .map(|t| SAFE_WF_READ_TOOLS.contains(&t))
+                    .unwrap_or(false);
+                if supervision_mode.eq_ignore_ascii_case("triage")
+                    && !is_triage_readonly_tool_allowed(&tool_title, &tool_kind, is_safe_wf_read_hint)
+                {
+                    let req_id =
+                        format!("perm_{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
+                    let reject_id = options.iter().find_map(|o| {
+                        let k = o.get("kind").and_then(|v| v.as_str()).unwrap_or("");
+                        if k == "reject_once" || k == "reject_always" {
+                            o.get("optionId").and_then(|v| v.as_str()).map(String::from)
+                        } else {
+                            None
+                        }
+                    });
+                    let (outcome_val, decision_lbl) = match reject_id {
+                        Some(oid) => (
+                            json!({ "outcome": { "outcome": "selected", "optionId": oid } }),
+                            oid,
+                        ),
+                        None => (
+                            json!({ "outcome": { "outcome": "cancelled" } }),
+                            "cancelled".to_string(),
+                        ),
+                    };
+                    let reason = format!(
+                        "只读 triage 模式硬约束：已拦截非只读工具调用 `{}` (kind={})",
+                        tool_title, tool_kind
+                    );
+                    let st = live.state.lock().await;
+                    self.persist_and_emit(
+                        &live,
+                        &st.record,
+                        "permission_decision",
+                        json!({
+                            "request_id": req_id,
+                            "tool_call_id": tc_id,
+                            "tool_title": tool_title,
+                            "tool_kind": tool_kind,
+                            "decision": decision_lbl,
+                            "actor": "triage_readonly_guard",
+                            "auto_approved": false,
+                            "reason": reason,
+                        }),
+                    );
+                    return Ok(outcome_val);
+                }
 
                 // 0. Deterministic PreToolUse Hook gate (hard block before auto-approve)
                 let session_project_id = live.state.lock().await.record.project_id.clone();
@@ -1848,16 +1918,7 @@ impl SupervisorManager {
                     );
                 }
 
-                let find_allow_opt = || {
-                    options.iter().find_map(|o| {
-                        let k = o.get("kind").and_then(|v| v.as_str()).unwrap_or("");
-                        if k == "allow_once" || k == "allow_always" {
-                            o.get("optionId").and_then(|v| v.as_str()).map(String::from)
-                        } else {
-                            None
-                        }
-                    })
-                };
+                let find_allow_opt = || select_allow_option_id(&options);
                 let find_reject_opt = || {
                     options.iter().find_map(|o| {
                         let k = o.get("kind").and_then(|v| v.as_str()).unwrap_or("");
@@ -1898,6 +1959,18 @@ impl SupervisorManager {
                         find_allow_opt().map(|oid| {
                             (
                                 actor,
+                                json!({ "outcome": { "outcome": "selected", "optionId": oid } }),
+                                oid,
+                            )
+                        })
+                    } else if privacy_warning.is_none()
+                        && st.record.scope_kind == "bot"
+                        && matches!(policy.as_str(), "auto_safe_all" | "auto_workspace_edit")
+                        && normalize_wf_tool_name(&tool_title) == Some("orlo_board_post")
+                    {
+                        find_allow_opt().map(|oid| {
+                            (
+                                "policy_auto_safe_all",
                                 json!({ "outcome": { "outcome": "selected", "optionId": oid } }),
                                 oid,
                             )

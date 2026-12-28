@@ -15,7 +15,7 @@ use crate::git;
 use crate::harness_evo::{self, EvolveOptions, HarnessTree};
 use crate::ir::WorkspacePolicy;
 use crate::memory::{self, MemoryCreateInput};
-use crate::orchestrator::{DelegateRequest, OrchestratorManager};
+use crate::orchestrator::{BoardMemberSpec, BoardSpawnRequest, DelegateRequest, OrchestratorManager};
 use crate::paths::norm_slash;
 use crate::privacy::PrivacyGate;
 use crate::settings::utc_now_iso;
@@ -114,7 +114,7 @@ pub struct TaskSliceRecord {
     pub unit_id: String,
     pub slice_order: i64,
     pub title: String,
-    pub kind: String, // "readonly_audit" | "workflow"
+    pub kind: String, // "readonly_audit" | "workflow" | "swarm_board"
     pub workflow_id: Option<String>,
     pub prompt: String,
     pub role: String,
@@ -994,6 +994,8 @@ pub async fn dispatch_program(
         let orchestrator = Arc::clone(orchestrator);
         let data_dir = data_dir.clone();
         let default_provider = default_provider.clone();
+        let orch_profile_id = detail.program.orchestrator_profile_id.clone();
+        let program_id_owned = program_id.to_string();
         let shared_invariants_text = shared_invariants_text.clone();
         let sanitized_goal = sanitized_goal.clone();
         let sanitized_extra = sanitized_extra.clone();
@@ -1013,7 +1015,7 @@ pub async fn dispatch_program(
             }
 
             // Collect read-only git diff stats without modifying the external project
-            let diff_stats = match git::list_diff_files(&data_dir, &unit.project_id, unit.worktree_path.as_deref()).await {
+            let mut diff_stats = match git::list_diff_files(&data_dir, &unit.project_id, unit.worktree_path.as_deref()).await {
                 Ok(val) => {
                     let files = val
                         .get("files")
@@ -1026,6 +1028,7 @@ pub async fn dispatch_program(
                 }
                 Err(_) => DiffStats::default(),
             };
+            let mut effective_unit_wt = unit.worktree_path.clone();
 
             let ws_path = PathBuf::from(&unit.workspace_path);
             let (scanned_files, top_entries) = scan_readonly_workspace_baseline(&ws_path);
@@ -1132,6 +1135,267 @@ pub async fn dispatch_program(
                         }
                         continue;
                     }
+                }
+
+                if slice.kind == "swarm_board" {
+                    // Hard boundary (§5): intra-unit swarm_board execution requires worktree/writable authorization
+                    if !matches!(unit.access_mode.as_str(), "worktree" | "writable") {
+                        any_failed = true;
+                        let dur = st0.elapsed().as_millis() as i64;
+                        let msg = format!(
+                            "PERMISSION_DENIED: swarm_board 施工切片仅允许在已获隔离工作树授权 (worktree/writable) 的子项目中执行，当前子项目权限为 {}。",
+                            unit.access_mode
+                        );
+                        digest_parts.push(msg.clone());
+                        unit_findings.push(json!({
+                            "severity": "P1",
+                            "item": format!("切片拦截 · {}", slice.title),
+                            "detail": msg,
+                        }));
+                        if let Ok(conn) = store::ensure_runtime_tables(&data_dir) {
+                            let _ = conn.execute(
+                                "UPDATE program_slices SET status = 'FAILED', summary = ?1, \
+                                 duration_ms = ?2, finished_at = ?3 WHERE slice_id = ?4",
+                                rusqlite::params![msg, dur, utc_now_iso(), slice.slice_id],
+                            );
+                        }
+                        continue;
+                    }
+
+                    // Ensure unit-scoped isolated worktree when access_mode == "worktree"
+                    let mut unit_exec_cwd = effective_unit_wt
+                        .clone()
+                        .unwrap_or_else(|| unit.workspace_path.clone());
+                    if unit.access_mode == "worktree" && effective_unit_wt.is_none() {
+                        let wt_tag = format!(
+                            "prog-{}-{}",
+                            &program_id_owned[program_id_owned.len().saturating_sub(6)..],
+                            &unit.unit_id[unit.unit_id.len().saturating_sub(6)..]
+                        );
+                        match git::create_worktree(&data_dir, &unit.project_id, &wt_tag, None).await {
+                            Ok(wt_res) => {
+                                if let Some(p) = wt_res.get("path").and_then(|v| v.as_str()) {
+                                    effective_unit_wt = Some(p.to_string());
+                                    unit_exec_cwd = p.to_string();
+                                    if let Ok(conn) = store::ensure_runtime_tables(&data_dir) {
+                                        let _ = conn.execute(
+                                            "UPDATE program_units SET worktree_path = ?1, updated_at = ?2 WHERE unit_id = ?3",
+                                            rusqlite::params![p, utc_now_iso(), unit.unit_id],
+                                        );
+                                    }
+                                }
+                            }
+                            Err(err) => {
+                                any_failed = true;
+                                let dur = st0.elapsed().as_millis() as i64;
+                                let msg = format!(
+                                    "WORKTREE_REQUIRED: 子项目 {} 处于 worktree 模式但创建隔离工作树失败，已拒绝回落写主目录：{}",
+                                    unit.project_name, err.message
+                                );
+                                digest_parts.push(msg.clone());
+                                unit_findings.push(json!({
+                                    "severity": "P1",
+                                    "item": format!("工作树隔离失败 · {}", slice.title),
+                                    "detail": msg,
+                                }));
+                                if let Ok(conn) = store::ensure_runtime_tables(&data_dir) {
+                                    let _ = conn.execute(
+                                        "UPDATE program_slices SET status = 'FAILED', summary = ?1, \
+                                         duration_ms = ?2, finished_at = ?3 WHERE slice_id = ?4",
+                                        rusqlite::params![msg, dur, utc_now_iso(), slice.slice_id],
+                                    );
+                                }
+                                continue;
+                            }
+                        }
+                    }
+
+                    let p_gate = PrivacyGate::from_data_dir(&data_dir);
+                    let scope_id = format!("prog:{}:{}", program_id_owned, slice.slice_id);
+                    let raw_brief = format!(
+                        "【多工程专项子项目蜂群施工】严格限定在当前子项目目录内完成任务，严禁越界读写其他工程目录。\n\
+                         PROJECT_ID = {}\n\
+                         PROJECT_NAME = {}\n\
+                         ACCESS_MODE = {}\n\
+                         PROGRAM_GOAL = {}\n\
+                         SHARED_INVARIANTS = {}\n\
+                         PRIOR_DECISIONS = {}\n\
+                         SLICE_TASK = {}\n\
+                         EXTRA_INSTRUCTION = {}",
+                        unit.project_id,
+                        unit.project_name,
+                        unit.access_mode,
+                        sanitized_goal,
+                        shared_invariants_text,
+                        prior_decisions,
+                        slice.prompt,
+                        sanitized_extra,
+                    );
+                    let safe_brief = p_gate.redact_with_limit(&raw_brief, 4800);
+
+                    let custom_members: Vec<BoardMemberSpec> = slice
+                        .output
+                        .get("workflow_params")
+                        .and_then(|v| v.get("members"))
+                        .and_then(|v| serde_json::from_value::<Vec<BoardMemberSpec>>(v.clone()).ok())
+                        .unwrap_or_default();
+                    let members = if !custom_members.is_empty() {
+                        custom_members
+                    } else {
+                        vec![
+                            BoardMemberSpec {
+                                name: Some("worker".to_string()),
+                                role: Some("coder".to_string()),
+                                provider_id: Some(default_provider.clone()),
+                                supervision_mode: Some("dev".to_string()),
+                                permission_policy: Some("auto_workspace_edit".to_string()),
+                                isolate_worktree: Some(false),
+                                ..Default::default()
+                            },
+                            BoardMemberSpec {
+                                name: Some("verifier".to_string()),
+                                role: Some("verifier".to_string()),
+                                provider_id: Some(default_provider.clone()),
+                                supervision_mode: Some("triage".to_string()),
+                                permission_policy: Some("auto_wf_read".to_string()),
+                                isolate_worktree: Some(false),
+                                ..Default::default()
+                            },
+                        ]
+                    };
+
+                    let spawn_res = orchestrator
+                        .spawn_swarm_board(BoardSpawnRequest {
+                            scope_id: Some(scope_id.clone()),
+                            title: Some(format!("{} · {}", unit.project_name, slice.title)),
+                            brief: safe_brief,
+                            parent_session_id: None,
+                            profile_id: Some(orch_profile_id.clone()),
+                            cwd: Some(unit_exec_cwd.clone()),
+                            project_id: Some(unit.project_id.clone()),
+                            members,
+                            policy: None,
+                            pre_approved: true,
+                            wait_for_idle_sec: Some(45.0),
+                            force_supervision_mode: Some("dev".to_string()),
+                            force_permission_policy: Some("auto_workspace_edit".to_string()),
+                        })
+                        .await;
+
+                    let dur = st0.elapsed().as_millis() as i64;
+                    match spawn_res {
+                        Ok(val) => {
+                            let _ = orchestrator
+                                .control_swarm_board(&scope_id, None, "close_board")
+                                .await;
+                            let board = orchestrator.read_swarm_board(&scope_id, 0, 200, None);
+                            let msg_count = board
+                                .get("total_messages")
+                                .and_then(|v| v.as_u64())
+                                .unwrap_or(0);
+                            let wakeups = board
+                                .get("wakeups_used")
+                                .and_then(|v| v.as_u64())
+                                .unwrap_or(0);
+                            let member_cnt = board
+                                .get("members")
+                                .and_then(|v| v.as_array())
+                                .map(|a| a.len())
+                                .unwrap_or(0);
+                            let last_verdict = board
+                                .get("messages")
+                                .and_then(|v| v.as_array())
+                                .and_then(|arr| {
+                                    arr.iter()
+                                        .rev()
+                                        .find(|m| {
+                                            matches!(
+                                                m.get("kind").and_then(|s| s.as_str()),
+                                                Some("verdict") | Some("update")
+                                            )
+                                        })
+                                        .and_then(|m| m.get("body").and_then(|b| b.as_str()))
+                                })
+                                .unwrap_or("")
+                                .chars()
+                                .take(220)
+                                .collect::<String>();
+
+                            // Refresh unit git diff stats after worktree swarm execution
+                            if let Ok(dval) = git::list_diff_files(
+                                &data_dir,
+                                &unit.project_id,
+                                effective_unit_wt.as_deref(),
+                            )
+                            .await
+                            {
+                                diff_stats = DiffStats {
+                                    files: dval.get("files").and_then(|v| v.as_array()).map(|a| a.len()).unwrap_or(0),
+                                    added: dval.get("total_added").and_then(|v| v.as_u64()).unwrap_or(0),
+                                    deleted: dval.get("total_deleted").and_then(|v| v.as_u64()).unwrap_or(0),
+                                };
+                            }
+
+                            let sum = if last_verdict.is_empty() {
+                                format!(
+                                    "异构蜂群施工完成（{} 成员 · {} 条留言 · {} 次唤醒）",
+                                    member_cnt, msg_count, wakeups
+                                )
+                            } else {
+                                format!(
+                                    "异构蜂群施工完成（{} 成员 / {} 唤醒）：{}",
+                                    member_cnt, wakeups, last_verdict
+                                )
+                            };
+                            gate_checks.passed += 1;
+                            digest_parts.push(sum.clone());
+                            let mut out_val = json!({
+                                "board_scope_id": scope_id,
+                                "member_count": member_cnt,
+                                "message_count": msg_count,
+                                "wakeups_used": wakeups,
+                                "approval_mode": val.get("approval_mode").cloned().unwrap_or(Value::Null),
+                                "summary": sum,
+                            });
+                            if let (Some(out_obj), Some(wf_params)) = (
+                                out_val.as_object_mut(),
+                                slice.output.get("workflow_params").cloned(),
+                            ) {
+                                out_obj.insert("workflow_params".to_string(), wf_params);
+                            }
+                            if let Ok(conn) = store::ensure_runtime_tables(&data_dir) {
+                                let _ = conn.execute(
+                                    "UPDATE program_slices SET status = 'SUCCEEDED', summary = ?1, \
+                                     output_json = ?2, duration_ms = ?3, finished_at = ?4 WHERE slice_id = ?5",
+                                    rusqlite::params![
+                                        sum,
+                                        serde_json::to_string(&out_val).unwrap_or_else(|_| "{}".to_string()),
+                                        dur,
+                                        utc_now_iso(),
+                                        slice.slice_id,
+                                    ],
+                                );
+                            }
+                        }
+                        Err(err) => {
+                            any_failed = true;
+                            let msg = format!("异构蜂群施工失败：{}", err.message);
+                            digest_parts.push(msg.clone());
+                            unit_findings.push(json!({
+                                "severity": "P1",
+                                "item": format!("蜂群切片失败 · {}", slice.title),
+                                "detail": msg,
+                            }));
+                            if let Ok(conn) = store::ensure_runtime_tables(&data_dir) {
+                                let _ = conn.execute(
+                                    "UPDATE program_slices SET status = 'FAILED', summary = ?1, \
+                                     duration_ms = ?2, finished_at = ?3 WHERE slice_id = ?4",
+                                    rusqlite::params![msg, dur, utc_now_iso(), slice.slice_id],
+                                );
+                            }
+                        }
+                    }
+                    continue;
                 }
 
                 // Default: strictly read-only (`triage`) ACP scout delegation via Orchestrator
@@ -1490,7 +1754,7 @@ fn parse_board_position(
     prompt_tokens: u64,
 ) -> BoardPosition {
     let tok_est = prompt_tokens + estimate_tokens(reply);
-    if let Some(val) = extract_fenced_json(reply, "wf_board_opinion") {
+    if let Some(val) = extract_fenced_json(reply, "orlo_board_opinion") {
         let stance = val
             .get("stance")
             .and_then(|v| v.as_str())
@@ -1677,7 +1941,7 @@ pub async fn convene_board_review(
                      TOPIC = {}\n\
                      CONTEXT = {}\n\
                      UNITS_SUMMARY:\n{}\n\n\
-                     请从 `{}` 视角独立给出方案建议，输出 ```wf_board_opinion``` JSON 代码块\
+                     请从 `{}` 视角独立给出方案建议，输出 ```orlo_board_opinion``` JSON 代码块\
                      （字段：role, stance, severity, option_title, summary, risk_level, rollback_cost）。",
                     role,
                     detail.program.title,
@@ -1796,7 +2060,7 @@ pub async fn convene_board_review(
                              CONTEXT = {}\n\
                              ROUND_1_DIGEST:\n{}\n\n\
                              请仅针对分歧点表态（AGREE / CONCERN / COUNTER_PROPOSAL，标明 severity=INFO|P2|P1|P0），\
-                             输出 ```wf_board_opinion``` JSON 代码块。",
+                             输出 ```orlo_board_opinion``` JSON 代码块。",
                             role, safe_topic, safe_note, r1_digest
                         ),
                         3200,
@@ -2360,4 +2624,246 @@ pub async fn evolve_program(
     });
     write_program_json(&data_dir, program_id, "evolution.json", &out);
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::supervisor::SupervisorManager;
+    use crate::swarm::SwarmEngine;
+    use tokio::sync::broadcast;
+
+    fn init_git_repo(path: &Path) {
+        fs::create_dir_all(path).unwrap();
+        let run_g = |args: &[&str]| {
+            std::process::Command::new("git")
+                .args(args)
+                .current_dir(path)
+                .status()
+                .unwrap()
+        };
+        assert!(run_g(&["init"]).success());
+        let _ = run_g(&["config", "user.email", "test@local"]);
+        let _ = run_g(&["config", "user.name", "Test"]);
+        fs::write(path.join("README.md"), "# Unit Repo\n").unwrap();
+        assert!(run_g(&["add", "."]).success());
+        assert!(run_g(&["commit", "-m", "init"]).success());
+    }
+
+    #[tokio::test]
+    async fn program_swarm_board_blocks_readonly_and_rolls_up_worktree_and_writable_units() {
+        let dir = std::env::temp_dir().join(format!("ade_prog_sb_{}", uuid::Uuid::new_v4().simple()));
+        let ext_base = std::env::temp_dir().join(format!("ade_prog_sb_ext_{}", uuid::Uuid::new_v4().simple()));
+        let ro_repo = ext_base.join("proj_ro");
+        let wt_repo = ext_base.join("proj_wt");
+        let plain_dir = ext_base.join("proj_plain");
+        init_git_repo(&ro_repo);
+        init_git_repo(&wt_repo);
+        fs::create_dir_all(&plain_dir).unwrap();
+        fs::create_dir_all(dir.join("registry")).unwrap();
+        fs::create_dir_all(dir.join("runs")).unwrap();
+        fs::write(
+            dir.join("registry").join("harnesses.json"),
+            crate::acp::default_harnesses_registry_json().to_string(),
+        )
+        .unwrap();
+        crate::settings::save_app_settings(
+            &dir,
+            &json!({ "general": { "multi_agent_approval_enabled": false } }),
+        );
+        fs::write(
+            dir.join("registry").join("projects.json"),
+            json!({
+                "projects": [
+                    { "id": "p_ro", "name": "Readonly Unit", "path": ro_repo.to_string_lossy().to_string() },
+                    { "id": "p_wt", "name": "Worktree Unit", "path": wt_repo.to_string_lossy().to_string() },
+                    { "id": "p_plain", "name": "Plain Writable Unit", "path": plain_dir.to_string_lossy().to_string() }
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("registry").join("local.overrides.json"),
+            json!({
+                "writable_roots": [
+                    wt_repo.to_string_lossy().to_string(),
+                    plain_dir.to_string_lossy().to_string()
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let (tx, _) = broadcast::channel(128);
+        let sup = SupervisorManager::new(dir.clone(), tx.clone());
+        let swarm = Arc::new(SwarmEngine::new());
+        let engine = RunEngine::new(dir.clone(), Arc::clone(&sup), Arc::clone(&swarm), tx);
+        let orch = OrchestratorManager::new_with_swarm(dir.clone(), Arc::clone(&sup), Arc::clone(&swarm));
+
+        // 1. Readonly unit MUST reject slice.kind == "swarm_board" with PERMISSION_DENIED
+        let prog_ro = create_program(
+            &dir,
+            ProgramCreateInput {
+                title: "Readonly Block Test".to_string(),
+                goal: "Attempt swarm_board on readonly unit".to_string(),
+                project_ids: vec!["p_ro".to_string()],
+                director_provider_id: Some("mock-acp".to_string()),
+                access_mode: Some("readonly".to_string()),
+                slices: vec![ProgramSliceInput {
+                    title: "Forbidden Swarm Build".to_string(),
+                    kind: Some("swarm_board".to_string()),
+                    workflow_id: None,
+                    prompt: Some("尝试在只读单元运行蜂群施工".to_string()),
+                    role: Some("coder".to_string()),
+                    params: None,
+                }],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(prog_ro.units[0].access_mode, "readonly");
+        let ro_res = dispatch_program(
+            &engine,
+            &orch,
+            &prog_ro.program.program_id,
+            DispatchProgramOpts::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(ro_res.slices[0].status, "FAILED");
+        assert!(
+            ro_res.slices[0].summary.contains("PERMISSION_DENIED"),
+            "expected PERMISSION_DENIED on readonly unit, got: {}",
+            ro_res.slices[0].summary
+        );
+        assert!(
+            orch.list_swarm_boards(None).is_empty(),
+            "blocked readonly unit must not spawn any swarm board"
+        );
+
+        // 2. Worktree-authorized git unit succeeds, creates isolated worktree, and rolls up board_scope_id + UnitDigest
+        let prog_wt = create_program(
+            &dir,
+            ProgramCreateInput {
+                title: "Worktree Swarm Test".to_string(),
+                goal: "Run isolated swarm_board on authorized worktree unit".to_string(),
+                project_ids: vec!["p_wt".to_string()],
+                director_provider_id: Some("mock-acp".to_string()),
+                access_mode: Some("worktree".to_string()),
+                slices: vec![ProgramSliceInput {
+                    title: "Isolated Swarm Implementation".to_string(),
+                    kind: Some("swarm_board".to_string()),
+                    workflow_id: None,
+                    prompt: Some("实现模块改造并验证".to_string()),
+                    role: Some("coder".to_string()),
+                    params: None,
+                }],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(prog_wt.units[0].access_mode, "worktree");
+        let wt_res = dispatch_program(
+            &engine,
+            &orch,
+            &prog_wt.program.program_id,
+            DispatchProgramOpts::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(wt_res.slices[0].status, "SUCCEEDED", "slice: {:?}", wt_res.slices[0]);
+        assert!(
+            wt_res.units[0].worktree_path.is_some(),
+            "worktree-authorized unit must record isolated worktree_path"
+        );
+        let scope_id = wt_res.slices[0]
+            .output
+            .get("board_scope_id")
+            .and_then(|v| v.as_str())
+            .expect("board_scope_id must roll up in slice output");
+        assert!(scope_id.starts_with("prog:"));
+        assert!(
+            wt_res.units[0].digest_summary.contains("异构蜂群施工完成"),
+            "UnitDigest must roll up swarm_board result: {}",
+            wt_res.units[0].digest_summary
+        );
+        let replayed = orch.read_swarm_board(scope_id, 0, 200, None);
+        assert_eq!(replayed["exists"], json!(true));
+        assert_eq!(replayed["closed"], json!(true));
+        assert_eq!(replayed["members"].as_array().unwrap().len(), 2);
+
+        // 3. Worktree mode on non-git dir fails cleanly with WORKTREE_REQUIRED (no silent main-dir fallback)
+        let prog_nogit = create_program(
+            &dir,
+            ProgramCreateInput {
+                title: "Non-Git Worktree Guard".to_string(),
+                goal: "Verify worktree mode refuses fallback on non-git folder".to_string(),
+                project_ids: vec!["p_plain".to_string()],
+                director_provider_id: Some("mock-acp".to_string()),
+                access_mode: Some("worktree".to_string()),
+                slices: vec![ProgramSliceInput {
+                    title: "Needs Git Worktree".to_string(),
+                    kind: Some("swarm_board".to_string()),
+                    workflow_id: None,
+                    prompt: Some("检查工作树隔离".to_string()),
+                    role: None,
+                    params: None,
+                }],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let nogit_res = dispatch_program(
+            &engine,
+            &orch,
+            &prog_nogit.program.program_id,
+            DispatchProgramOpts::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(nogit_res.slices[0].status, "FAILED");
+        assert!(
+            nogit_res.slices[0].summary.contains("WORKTREE_REQUIRED"),
+            "expected WORKTREE_REQUIRED, got: {}",
+            nogit_res.slices[0].summary
+        );
+
+        // 4. Writable mode on non-git dir succeeds cleanly
+        let prog_writable = create_program(
+            &dir,
+            ProgramCreateInput {
+                title: "Writable Swarm Test".to_string(),
+                goal: "Run swarm_board on writable unit".to_string(),
+                project_ids: vec!["p_plain".to_string()],
+                director_provider_id: Some("mock-acp".to_string()),
+                access_mode: Some("writable".to_string()),
+                slices: vec![ProgramSliceInput {
+                    title: "Writable Swarm Build".to_string(),
+                    kind: Some("swarm_board".to_string()),
+                    workflow_id: None,
+                    prompt: Some("在可写单元中执行蜂群施工".to_string()),
+                    role: None,
+                    params: None,
+                }],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(prog_writable.units[0].access_mode, "writable");
+        let w_res = dispatch_program(
+            &engine,
+            &orch,
+            &prog_writable.program.program_id,
+            DispatchProgramOpts::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(w_res.slices[0].status, "SUCCEEDED", "writable slice: {:?}", w_res.slices[0]);
+        assert!(w_res.slices[0].output.get("board_scope_id").and_then(|v| v.as_str()).is_some());
+
+        sup.shutdown_all_blocking();
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&ext_base);
+    }
 }

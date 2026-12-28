@@ -1,6 +1,7 @@
 //! Modular HTTP route handlers grouped by domain.
 
 pub(crate) mod bots;
+pub(crate) mod browser;
 pub(crate) mod programs;
 pub(crate) mod projects;
 pub(crate) mod pty;

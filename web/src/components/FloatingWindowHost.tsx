@@ -8,6 +8,7 @@ import {
   Maximize2,
   Minimize2,
   Minus,
+  PanelRightOpen,
   RefreshCw,
   ScrollText,
   ShieldCheck,
@@ -17,7 +18,7 @@ import {
   ZoomOut,
 } from "lucide-react";
 import { useRunStore } from "../stores/runStore";
-import { usePluginUiStore } from "../stores/pluginUiStore";
+import { resolveSplitPaneEnabled, usePluginUiStore } from "../stores/pluginUiStore";
 import { useWindowStore, type FloatingWindowItem } from "../stores/windowStore";
 import { AcpTerminalWindow } from "./AcpTerminalWindow";
 import { ArtifactPreviewPane } from "./ArtifactPreviewPane";
@@ -29,13 +30,33 @@ import {
   PluginGlyph,
   resolvePluginIframeUrl,
 } from "./PluginMiniWidget";
-import { DshPluginHost } from "./DshPluginHost";
+import { DshPluginHost, type SplitPaneRuntimeBridge } from "./DshPluginHost";
 
-const PluginConsoleWindow: React.FC<{ pluginId?: string; url?: string; title: string }> = ({
-  pluginId,
-  url,
-  title,
-}) => {
+function hasFloatingOverlayOcclusion(winId: string, winZ: number, minimized: boolean): boolean {
+  if (minimized) return true;
+  if (typeof document === "undefined") return false;
+  if (document.querySelector("dialog[open]")) return true;
+  const openPopovers = document.querySelectorAll("[popover]:popover-open");
+  for (const el of openPopovers) {
+    if (
+      !el.classList.contains("wf-toast-stack") &&
+      !el.classList.contains("ade-thread-hover-card")
+    ) {
+      return true;
+    }
+  }
+  const wins = useWindowStore.getState().windows;
+  return wins.some((w) => w.id !== winId && !w.minimized && w.z > winZ);
+}
+
+const PluginConsoleWindow: React.FC<{
+  win: FloatingWindowItem;
+  pluginId?: string;
+  url?: string;
+  title: string;
+  onToggleMaximize: () => void;
+  onClose: () => void;
+}> = ({ win, pluginId, url, title, onToggleMaximize, onClose }) => {
   const overview = useRunStore((s) => s.overview);
   const showToast = useRunStore((s) => s.showToast);
   const saved = usePluginUiStore((s) => (pluginId ? s.windowRects[pluginId] : undefined));
@@ -49,6 +70,49 @@ const PluginConsoleWindow: React.FC<{ pluginId?: string; url?: string; title: st
   const [reloadKey, setReloadKey] = useState(0);
   const [viewMode, setViewMode] = useState<"native" | "web">(
     saved?.viewMode ? saved.viewMode : canNative && !url ? "native" : canNative ? "native" : "web"
+  );
+  const [overlayOccluded, setOverlayOccluded] = useState<boolean>(() =>
+    hasFloatingOverlayOcclusion(win.id, win.z, win.minimized)
+  );
+
+  useEffect(() => {
+    if (!hasDshBundle || !plugin?.has_embedded_webview || typeof document === "undefined") {
+      setOverlayOccluded(Boolean(win.minimized));
+      return;
+    }
+    let rafId = 0;
+    const syncOccluded = () => {
+      const next = hasFloatingOverlayOcclusion(win.id, win.z, win.minimized);
+      setOverlayOccluded((prev) => (prev === next ? prev : next));
+    };
+    const schedule = () => {
+      if (rafId) cancelAnimationFrame(rafId);
+      rafId = requestAnimationFrame(syncOccluded);
+    };
+    const unsubWins = useWindowStore.subscribe(schedule);
+    document.addEventListener("toggle", schedule, true);
+    document.addEventListener("close", schedule, true);
+    syncOccluded();
+    return () => {
+      if (rafId) cancelAnimationFrame(rafId);
+      unsubWins();
+      document.removeEventListener("toggle", schedule, true);
+      document.removeEventListener("close", schedule, true);
+    };
+  }, [hasDshBundle, plugin?.has_embedded_webview, win.id, win.z, win.minimized]);
+
+  const floatingSurfaceRuntime = React.useMemo<SplitPaneRuntimeBridge>(
+    () => ({
+      surface: "floating",
+      surfaceRectKey: `${win.x},${win.y},${win.w},${win.h},${win.maximized ? 1 : 0},${win.minimized ? 1 : 0}`,
+      layoutMode: win.maximized ? "full" : "split",
+      aiTurning: false,
+      overlayOccluded,
+      closing: false,
+      onToggleLayout: onToggleMaximize,
+      onClose,
+    }),
+    [win.x, win.y, win.w, win.h, win.maximized, win.minimized, overlayOccluded, onToggleMaximize, onClose]
   );
 
   const updateZoom = (next: number) => {
@@ -148,6 +212,9 @@ const PluginConsoleWindow: React.FC<{ pluginId?: string; url?: string; title: st
           <DshPluginHost
             pluginId={pluginId}
             routePrefix={pluginId}
+            slotName="floating"
+            fallbackToMain
+            splitPaneRuntime={floatingSurfaceRuntime}
             fallback={
               plugin ? <NativePluginView plugin={plugin} onShowToast={showToast} /> : undefined
             }
@@ -227,6 +294,11 @@ const DraggableWindow: React.FC<{ win: FloatingWindowItem }> = ({ win }) => {
   const toggleMaximize = useWindowStore((s) => s.toggleMaximize);
   const moveWindow = useWindowStore((s) => s.moveWindow);
   const resizeWindow = useWindowStore((s) => s.resizeWindow);
+  const overview = useRunStore((s) => s.overview);
+  const pluginInfo =
+    win.kind === "plugin_console" && win.pluginId
+      ? (overview?.plugins || []).find((p) => (p.tool_id || p.id) === win.pluginId) || null
+      : null;
 
   const dragRef = useRef<{ startX: number; startY: number; origX: number; origY: number } | null>(null);
   const resizeRef = useRef<{ startX: number; startY: number; origW: number; origH: number } | null>(null);
@@ -341,13 +413,32 @@ const DraggableWindow: React.FC<{ win: FloatingWindowItem }> = ({ win }) => {
       <div className="float-win-header" onMouseDown={onHeaderDown} onDoubleClick={() => toggleMaximize(win.id)}>
         <div className="float-win-title">
           {win.kind === "plugin_console" && win.pluginId ? (
-            <PluginGlyph pluginId={win.pluginId} size={14} />
+            <PluginGlyph plugin={pluginInfo} pluginId={win.pluginId} size={14} />
           ) : (
             <Icon size={14} style={{ color: iconColor, flexShrink: 0 }} />
           )}
           <span>{win.title}</span>
         </div>
         <div style={{ display: "flex", alignItems: "center", gap: 3 }}>
+          {win.kind === "plugin_console" &&
+            win.pluginId &&
+            pluginInfo &&
+            resolveSplitPaneEnabled(pluginInfo) && (
+              <button
+                type="button"
+                className="btn btn-xs btn-ghost"
+                title="贴回右侧分栏"
+                aria-label="贴回右侧分栏"
+                data-testid="float-win-dock-back-btn"
+                onClick={() => {
+                  const pid = win.pluginId!;
+                  closeWindow(win.id);
+                  usePluginUiStore.getState().openPluginSplitPane(pid);
+                }}
+              >
+                <PanelRightOpen size={12.5} />
+              </button>
+            )}
           {win.kind === "plugin_console" && win.pluginId && (
             <button
               type="button"
@@ -403,7 +494,14 @@ const DraggableWindow: React.FC<{ win: FloatingWindowItem }> = ({ win }) => {
         )}
         {win.kind === "run_logs" && <RunLogsWindow runId={win.runId} />}
         {win.kind === "plugin_console" && (win.url || win.pluginId) && (
-          <PluginConsoleWindow pluginId={win.pluginId} url={win.url} title={win.title} />
+          <PluginConsoleWindow
+            win={win}
+            pluginId={win.pluginId}
+            url={win.url}
+            title={win.title}
+            onToggleMaximize={() => toggleMaximize(win.id)}
+            onClose={() => closeWindow(win.id)}
+          />
         )}
         {win.kind === "artifact_preview" && win.artifact && (
           <ArtifactPreviewPane artifact={win.artifact} />
@@ -420,6 +518,20 @@ export const FloatingWindowHost: React.FC = () => {
   const windows = useWindowStore((s) => s.windows);
   const focusWindow = useWindowStore((s) => s.focusWindow);
   const closeWindow = useWindowStore((s) => s.closeWindow);
+
+  // Mutual exclusion: if a plugin opens in the right split pane (header, dock, ai_reveal,
+  // or plugin splitPane.open()), close its floating console window so both surfaces never
+  // contend for the same native child WebView2.
+  useEffect(() => {
+    return usePluginUiStore.subscribe((state, prev) => {
+      const pid = state.activeSplitPluginId;
+      if (!pid || pid === prev.activeSplitPluginId) return;
+      const winId = `plugin-console-${pid}`;
+      if (useWindowStore.getState().windows.some((w) => w.id === winId)) {
+        useWindowStore.getState().closeWindow(winId);
+      }
+    });
+  }, []);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -459,7 +571,15 @@ export const FloatingWindowHost: React.FC = () => {
               ) : w.kind === "run_logs" ? (
                 <ScrollText size={13} style={{ color: "var(--cyan)" }} />
               ) : w.kind === "plugin_console" ? (
-                <PluginGlyph pluginId={w.pluginId} size={13} />
+                <PluginGlyph
+                  plugin={
+                    (useRunStore.getState().overview?.plugins || []).find(
+                      (p) => (p.tool_id || p.id) === w.pluginId
+                    ) || null
+                  }
+                  pluginId={w.pluginId}
+                  size={13}
+                />
               ) : (
                 <SquareTerminal size={13} style={{ color: "var(--violet)" }} />
               )}

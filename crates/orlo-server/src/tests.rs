@@ -81,6 +81,7 @@ async fn auth_cors_spa_and_native_routes_work_without_sidecar() {
             web_dist_dir: None,
             acp_manager: None,
             supervisor: None,
+            embedded_browser: None,
         },
     )
     .await
@@ -297,6 +298,7 @@ async fn sse_events_watcher_and_streaming_reverse_proxy_work() {
             web_dist_dir: None,
             acp_manager: None,
             supervisor: None,
+            embedded_browser: None,
         },
     )
     .await
@@ -420,6 +422,7 @@ async fn pure_rust_supervisor_http_and_sse_work_with_sidecar_off() {
             web_dist_dir: None,
             acp_manager: None,
             supervisor: None,
+            embedded_browser: None,
         },
     )
     .await
@@ -593,6 +596,7 @@ async fn reverse_proxy_security_hardening_enforced() {
             web_dist_dir: None,
             acp_manager: None,
             supervisor: None,
+            embedded_browser: None,
         },
     )
     .await
@@ -653,6 +657,7 @@ async fn reverse_proxy_security_hardening_enforced() {
             web_dist_dir: None,
             acp_manager: None,
             supervisor: None,
+            embedded_browser: None,
         },
     )
     .await
@@ -786,6 +791,7 @@ async fn batch6_routes_work_end_to_end_with_sidecar_off() {
             web_dist_dir: None,
             acp_manager: None,
             supervisor: None,
+            embedded_browser: None,
         },
     )
     .await
@@ -1277,6 +1283,7 @@ async fn batch7_routes_work_end_to_end_with_sidecar_off() {
             web_dist_dir: None,
             acp_manager: None,
             supervisor: None,
+            embedded_browser: None,
         },
     )
     .await
@@ -1771,6 +1778,7 @@ async fn batch8_routes_work_end_to_end_with_sidecar_off() {
             web_dist_dir: None,
             acp_manager: None,
             supervisor: None,
+            embedded_browser: None,
         },
     )
     .await
@@ -2105,6 +2113,7 @@ async fn in_process_tauri_handle_lifecycle_and_cors_work() {
         web_dist_dir: None,
         acp_manager: None,
         supervisor: Some(supervisor),
+        embedded_browser: None,
     };
     tokio::spawn(async move {
         if let Ok(h) = start_on_listener(std_listener, cfg).await {
@@ -2181,6 +2190,7 @@ async fn upload_artifact_and_range_stream_mp4() {
             web_dist_dir: None,
             acp_manager: None,
             supervisor: None,
+            embedded_browser: None,
         },
     )
     .await
@@ -2282,6 +2292,7 @@ async fn chat_image_attachment_upload_fetch_and_prompt_blocks() {
             web_dist_dir: None,
             acp_manager: None,
             supervisor: None,
+            embedded_browser: None,
         },
     )
     .await
@@ -2424,6 +2435,7 @@ console.log('CLI_REPLY:' + (args[0] || ''));
         web_dist_dir: None,
         acp_manager: None,
         supervisor: None,
+        embedded_browser: None,
     };
     let (listener, addr) = bind_sync("127.0.0.1:0".parse().unwrap()).unwrap();
     let handle = start_on_listener(listener, cfg).await.unwrap();
@@ -2628,6 +2640,7 @@ async fn api_plugin_proxy_loopback_forward_and_ssrf_guard() {
         web_dist_dir: None,
         acp_manager: None,
         supervisor: None,
+        embedded_browser: None,
     };
     let (listener, addr) = bind_sync("127.0.0.1:0".parse().unwrap()).unwrap();
     let handle = start_on_listener(listener, cfg).await.unwrap();
@@ -2836,6 +2849,7 @@ async fn native_fs_pick_dry_run_and_project_capabilities_crud() {
             web_dist_dir: None,
             acp_manager: None,
             supervisor: None,
+            embedded_browser: None,
         },
     )
     .await
@@ -3117,6 +3131,7 @@ async fn frontier_upgrades_hooks_compact_consolidate_evolve_eval_and_jobs_e2e() 
             web_dist_dir: None,
             acp_manager: None,
             supervisor: None,
+            embedded_browser: None,
         },
     )
     .await
@@ -3350,6 +3365,7 @@ async fn bg_tasks_http_lifecycle_and_auth_providers_refresh() {
             web_dist_dir: None,
             acp_manager: None,
             supervisor: None,
+            embedded_browser: None,
         },
     )
     .await
@@ -3506,6 +3522,7 @@ async fn delegations_api_enriches_model_and_activity_from_persisted_and_live_sta
             web_dist_dir: None,
             acp_manager: None,
             supervisor: None,
+            embedded_browser: None,
         },
     )
     .await
@@ -3612,3 +3629,1532 @@ async fn delegations_api_enriches_model_and_activity_from_persisted_and_live_sta
     handle.signal_shutdown();
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn swarm_board_http_routes_spawn_list_read_post_privacy_and_control() {
+    let dir = make_temp_repo();
+    fs::write(
+        dir.join("registry").join("harnesses.json"),
+        orlo_core::acp::default_harnesses_registry_json().to_string(),
+    )
+    .unwrap();
+    orlo_core::settings::save_app_settings(
+        &dir,
+        &json!({ "general": { "multi_agent_approval_enabled": false } }),
+    );
+
+    let (listener, _) = bind_sync("127.0.0.1:0".parse().unwrap()).unwrap();
+    let token = "tok-swarm-board-http".to_string();
+    let handle = start_on_listener(
+        listener,
+        ServerConfig {
+            data_dir: dir.clone(),
+            access_token: Some(token.clone()),
+            upstream: Arc::new(StaticUpstream(None)),
+            web_dist_dir: None,
+            acp_manager: None,
+            supervisor: None,
+            embedded_browser: None,
+        },
+    )
+    .await
+    .unwrap();
+    let base = handle.base_url();
+    let auth_hdr = format!("Bearer {}", token);
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    // 1. List initially empty
+    let init_list: Value = client
+        .get(format!("{}/api/swarm/boards", base))
+        .header("Authorization", &auth_hdr)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(init_list["ok"], json!(true));
+    assert_eq!(init_list["boards"].as_array().unwrap().len(), 0);
+
+    // 2. Spawn SwarmBoard via HTTP
+    let spawn_resp = client
+        .post(format!("{}/api/swarm/boards/spawn", base))
+        .header("Authorization", &auth_hdr)
+        .json(&json!({
+            "scope_id": "board:http_test_1",
+            "title": "HTTP 异构蜂群测试",
+            "brief": "@backend 请实现状态接口",
+            "parent_session_id": "thr_http_parent",
+            "pre_approved": true,
+            "wait_for_idle_sec": 8.0,
+            "members": [
+                {
+                    "name": "backend",
+                    "role": "coder",
+                    "provider_id": "mock-acp",
+                    "supervision_mode": "dev",
+                    "isolate_worktree": false
+                },
+                {
+                    "name": "verifier",
+                    "role": "verifier",
+                    "provider_id": "mock-acp",
+                    "supervision_mode": "triage"
+                }
+            ]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(spawn_resp.status(), StatusCode::OK);
+    let spawned: Value = spawn_resp.json().await.unwrap();
+    assert_eq!(spawned["ok"], json!(true));
+    assert_eq!(spawned["scope_id"], json!("board:http_test_1"));
+    assert_eq!(spawned["members_spawned"], json!(2));
+
+    // 3. List filtered by parent_session_id
+    let list_filtered: Value = client
+        .get(format!("{}/api/swarm/boards?parent_session_id=thr_http_parent", base))
+        .header("Authorization", &auth_hdr)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(list_filtered["ok"], json!(true));
+    assert_eq!(list_filtered["boards"].as_array().unwrap().len(), 1);
+    assert_eq!(list_filtered["boards"][0]["scope_id"], json!("board:http_test_1"));
+
+    // 4. Read board snapshot
+    let board_get: Value = client
+        .get(format!("{}/api/swarm/boards/board:http_test_1?since_seq=0&limit=50", base))
+        .header("Authorization", &auth_hdr)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(board_get["ok"], json!(true));
+    assert_eq!(board_get["exists"], json!(true));
+    assert_eq!(board_get["members"].as_array().unwrap().len(), 2);
+
+    // 5. Human post with PrivacyGate redaction & @verifier wakeup
+    let post_resp = client
+        .post(format!("{}/api/swarm/boards/board:http_test_1/post", base))
+        .header("Authorization", &auth_hdr)
+        .json(&json!({
+            "author": "human",
+            "kind": "human",
+            "body": "@verifier 请复核 192.168.1.99 及 secret=http_secret_987654321"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(post_resp.status(), StatusCode::OK);
+    let posted: Value = post_resp.json().await.unwrap();
+    assert_eq!(posted["ok"], json!(true));
+    assert_eq!(posted["woken_members"], json!(["verifier"]));
+    let body_txt = posted["message"]["body"].as_str().unwrap_or("");
+    assert!(!body_txt.contains("192.168.1.99"));
+    assert!(!body_txt.contains("http_secret_987654321"));
+    assert!(body_txt.contains("[REDACTED_IP]") && body_txt.contains("[REDACTED_SECRET]"));
+
+    // 6. Control plane: pause -> resume -> quarantine -> close_board -> reopen_board -> invalid action
+    for (target, action, expect_state) in [
+        (Some("backend"), "pause", Some("paused")),
+        (Some("backend"), "resume", Some("waiting")),
+        (Some("verifier"), "quarantine", Some("quarantined")),
+        (Some("verifier"), "unquarantine", Some("waiting")),
+    ] {
+        let ctrl_resp = client
+            .post(format!("{}/api/swarm/boards/board:http_test_1/control", base))
+            .header("Authorization", &auth_hdr)
+            .json(&json!({ "target_member": target, "action": action }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ctrl_resp.status(), StatusCode::OK);
+        let ctrl: Value = ctrl_resp.json().await.unwrap();
+        assert_eq!(ctrl["ok"], json!(true));
+        if let (Some(tname), Some(st)) = (target, expect_state) {
+            let m = ctrl["board"]["members"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|x| x["member_name"] == tname)
+                .unwrap();
+            assert_eq!(m["state"], json!(st));
+        }
+    }
+
+    let close_val: Value = client
+        .post(format!("{}/api/swarm/boards/board:http_test_1/control", base))
+        .header("Authorization", &auth_hdr)
+        .json(&json!({ "action": "close_board" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(close_val["board"]["closed"], json!(true));
+
+    let bad_ctrl = client
+        .post(format!("{}/api/swarm/boards/board:http_test_1/control", base))
+        .header("Authorization", &auth_hdr)
+        .json(&json!({ "action": "invalid_action_xyz" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_ctrl.status(), StatusCode::BAD_REQUEST);
+
+    handle.signal_shutdown();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+
+#[tokio::test]
+async fn swarm_board_http_and_mcp_orlo_board_read_preserve_long_brief_and_propagate_policy() {
+    let dir = make_temp_repo();
+    fs::write(
+        dir.join("registry").join("harnesses.json"),
+        orlo_core::acp::default_harnesses_registry_json().to_string(),
+    )
+    .unwrap();
+    orlo_core::settings::save_app_settings(
+        &dir,
+        &json!({ "general": { "multi_agent_approval_enabled": false } }),
+    );
+
+    let (listener, _) = bind_sync("127.0.0.1:0".parse().unwrap()).unwrap();
+    let token = "tok-sb-long".to_string();
+    let handle = start_on_listener(
+        listener,
+        ServerConfig {
+            data_dir: dir.clone(),
+            access_token: Some(token.clone()),
+            upstream: Arc::new(StaticUpstream(None)),
+            web_dist_dir: None,
+            acp_manager: None,
+            supervisor: None,
+            embedded_browser: None,
+        },
+    )
+    .await
+    .unwrap();
+    let base = handle.base_url();
+    let auth_hdr = format!("Bearer {}", token);
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    // 1. Create parent dev thread under auto_safe_all
+    let parent: Value = client
+        .post(format!("{}/api/threads", base))
+        .header("Authorization", &auth_hdr)
+        .json(&json!({
+            "provider_id": "mock-acp",
+            "title": "Swarm Parent HTTP Test",
+            "supervision_mode": "dev",
+            "permission_policy": "auto_safe_all"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let psid = parent["session"]["session_id"].as_str().unwrap().to_string();
+
+    // 2. Spawn 4-member SwarmBoard with > 4000-char brief & secret
+    let long_brief = format!(
+        "总控任务说明：{} 敏感密钥 api_key=sk_http_secret_55667788 必须脱敏。",
+        "详细模块契约与接口对齐说明。".repeat(120)
+    );
+    let spawn_res: Value = client
+        .post(format!("{}/api/swarm/boards/spawn", base))
+        .header("Authorization", &auth_hdr)
+        .json(&json!({
+            "scope_id": "board:http_long_4m",
+            "title": "HTTP Long Brief Swarm",
+            "brief": long_brief,
+            "parent_session_id": psid,
+            "members": [
+                { "name": "ui_a", "role": "frontend", "provider_id": "mock-acp", "supervision_mode": "dev", "task": format!("UI_TASK_A: {}", "打磨交互状态与组件规范。".repeat(80)) },
+                { "name": "backend_hardening", "role": "backend", "provider_id": "mock-acp", "supervision_mode": "dev", "task": format!("BACKEND_TASK_B: {}", "加固权限与隐私网关逻辑。".repeat(80)) },
+                { "name": "docs_hygiene", "role": "docs", "provider_id": "mock-acp", "supervision_mode": "dev", "task": format!("DOCS_TASK_C: {}", "更新架构与版本兼容文档。".repeat(80)) },
+                { "name": "verifier", "role": "verifier", "provider_id": "mock-acp", "supervision_mode": "triage", "task": "VERIFIER_TASK_D: 只读审阅。" }
+            ],
+            "wait_for_idle_sec": 10.0
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(spawn_res["ok"], json!(true));
+    assert_eq!(spawn_res["members_spawned"], json!(4));
+
+    // 3. Call real MCP `orlo_board_read` JSON-RPC tool against this sandbox HTTP server
+    let _env_guard = workflow_api_env_lock().lock().await;
+    std::env::set_var("ORLO_API_URL", &base);
+    std::env::set_var("ORLO_API_TOKEN", &token);
+    let (tx, _) = tokio::sync::broadcast::channel(16);
+    let sup = SupervisorManager::new(dir.clone(), tx.clone());
+    let swarm = Arc::new(orlo_core::swarm::SwarmEngine::new());
+    let engine = orlo_core::engine::RunEngine::new(dir.clone(), sup, swarm, tx);
+    let rpc_resp = orlo_core::mcp_stdio::handle_rpc_message(
+        &engine,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 99,
+            "method": "tools/call",
+            "params": {
+                "name": "orlo_board_read",
+                "arguments": { "scope_id": "board:http_long_4m", "since_seq": 0, "limit": 50 }
+            }
+        }),
+    )
+    .await
+    .unwrap();
+    std::env::remove_var("ORLO_API_URL");
+    std::env::remove_var("ORLO_API_TOKEN");
+    drop(_env_guard);
+
+    let text_blob = rpc_resp["result"]["content"][0]["text"]
+        .as_str()
+        .expect("orlo_board_read must return JSON text payload");
+    let mcp_board: Value = serde_json::from_str(text_blob).unwrap();
+    let mcp_msg1 = mcp_board["messages"][0]["body"].as_str().unwrap_or("");
+    assert!(
+        mcp_msg1.chars().count() > 3500,
+        "orlo_board_read #1 body must be > 3500 chars, got {}",
+        mcp_msg1.chars().count()
+    );
+    assert!(
+        !mcp_msg1.contains("truncated"),
+        "orlo_board_read must NOT truncate #1 at 1200 chars"
+    );
+    assert!(mcp_msg1.contains("BACKEND_TASK_B") && mcp_msg1.contains("DOCS_TASK_C"));
+    assert!(!mcp_msg1.contains("sk_http_secret_55667788"));
+    assert!(mcp_msg1.contains("[REDACTED_SECRET]"));
+
+    // 4. Mid-session HTTP policy update on parent propagates to live dev workers & caps triage verifier
+    let members = spawn_res["board"]["members"].as_array().unwrap();
+    let back_sid = members
+        .iter()
+        .find(|m| m["member_name"] == "backend_hardening")
+        .unwrap()["sub_session_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let ver_sid = members
+        .iter()
+        .find(|m| m["member_name"] == "verifier")
+        .unwrap()["sub_session_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let pol_resp = client
+        .post(format!("{}/api/supervisor/sessions/{}/policy", base, psid))
+        .header("Authorization", &auth_hdr)
+        .json(&json!({ "permission_policy": "auto_all" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(pol_resp.status(), StatusCode::OK);
+
+    let back_det: Value = client
+        .get(format!("{}/api/supervisor/sessions/{}", base, back_sid))
+        .header("Authorization", &auth_hdr)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let ver_det: Value = client
+        .get(format!("{}/api/supervisor/sessions/{}", base, ver_sid))
+        .header("Authorization", &auth_hdr)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(back_det["session"]["permission_policy"], json!("auto_all"));
+    assert_eq!(ver_det["session"]["permission_policy"], json!("auto_safe_all"));
+
+    handle.signal_shutdown();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+fn workflow_api_env_lock() -> &'static tokio::sync::Mutex<()> {
+    static LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
+struct MockEmbeddedBrowser {
+    data_dir: PathBuf,
+}
+
+impl orlo_core::embedded_browser::EmbeddedBrowserHost for MockEmbeddedBrowser {
+    fn status(&self) -> orlo_core::embedded_browser::BrowserFuture<'_> {
+        Box::pin(async move {
+            Ok(json!({
+                "supported": true,
+                "active_space": "default",
+                "spaces": ["default", "dev"],
+                "active_tab_id": "tab_1",
+                "tabs": [{
+                    "tab_id": "tab_1",
+                    "space": "default",
+                    "url": "https://example.com",
+                    "title": "Example",
+                    "loading": false,
+                    "can_go_back": false,
+                    "can_go_forward": false,
+                    "console_error_count": 1
+                }],
+                "visible": true,
+                "locked": false,
+                "picker_active": false,
+                "console_error_count": 1
+            }))
+        })
+    }
+
+    fn open_tab(
+        &self,
+        req: orlo_core::embedded_browser::BrowserOpenTabReq,
+    ) -> orlo_core::embedded_browser::BrowserFuture<'_> {
+        Box::pin(async move {
+            let space = orlo_core::embedded_browser::sanitize_space_id(
+                req.space.as_deref().unwrap_or("default"),
+            )?;
+            let url = orlo_core::embedded_browser::validate_browser_url(
+                req.url.as_deref().unwrap_or("about:blank"),
+            )?;
+            Ok(json!({
+                "ok": true,
+                "space": space,
+                "url": url,
+                "tab_id": "tab_2",
+                "reveal": req.reveal.unwrap_or(true)
+            }))
+        })
+    }
+
+    fn switch_tab(&self, tab_id: &str) -> orlo_core::embedded_browser::BrowserFuture<'_> {
+        let tid = tab_id.to_string();
+        Box::pin(async move {
+            if tid == "missing" {
+                return Err(orlo_core::embedded_browser::BrowserErrorCode::TabNotFound
+                    .err(format!("未找到标签页: {}", tid)));
+            }
+            Ok(json!({ "ok": true, "active_tab_id": tid }))
+        })
+    }
+
+    fn close_tab(&self, tab_id: &str) -> orlo_core::embedded_browser::BrowserFuture<'_> {
+        let tid = tab_id.to_string();
+        Box::pin(async move { Ok(json!({ "ok": true, "closed": tid })) })
+    }
+
+    fn switch_space(
+        &self,
+        space: &str,
+        url: Option<&str>,
+    ) -> orlo_core::embedded_browser::BrowserFuture<'_> {
+        let sp = space.to_string();
+        let u = url.map(String::from);
+        Box::pin(async move {
+            let clean = orlo_core::embedded_browser::sanitize_space_id(&sp)?;
+            Ok(json!({ "ok": true, "active_space": clean, "url": u }))
+        })
+    }
+
+    fn navigate(
+        &self,
+        tab_id: Option<&str>,
+        url: &str,
+    ) -> orlo_core::embedded_browser::BrowserFuture<'_> {
+        let tid = tab_id.map(String::from);
+        let u = url.to_string();
+        Box::pin(async move {
+            let valid = orlo_core::embedded_browser::validate_browser_url(&u)?;
+            Ok(json!({ "ok": true, "tab_id": tid, "url": valid }))
+        })
+    }
+
+    fn history(
+        &self,
+        tab_id: Option<&str>,
+        direction: &str,
+    ) -> orlo_core::embedded_browser::BrowserFuture<'_> {
+        let tid = tab_id.map(String::from);
+        let dir = direction.to_string();
+        Box::pin(async move {
+            match dir.as_str() {
+                "stall" => Err(orlo_core::embedded_browser::BrowserErrorCode::Timeout
+                    .err("ExecuteScript 超时（12s）")),
+                "warmup" => Err(orlo_core::embedded_browser::BrowserErrorCode::NotReady
+                    .err("WebView 尚未就绪")),
+                "boom" => Err("unexpected host failure".to_string()),
+                _ => Ok(json!({ "ok": true, "tab_id": tid, "direction": dir })),
+            }
+        })
+    }
+
+    fn snapshot(
+        &self,
+        req: orlo_core::embedded_browser::BrowserSnapshotReq,
+    ) -> orlo_core::embedded_browser::BrowserFuture<'_> {
+        let tid = req.tab_id.unwrap_or_else(|| "tab_1".to_string());
+        let include_ax = req.include_ax_tree.unwrap_or(true);
+        let want_som = req.som.unwrap_or(false);
+        Box::pin(async move {
+            let mut out = json!({
+                "tab_id": tid,
+                "url": "https://example.com",
+                "title": "Example Page",
+                "include_ax_tree": include_ax,
+                "ax_elements_added": if include_ax { 1 } else { 0 },
+                "text": "Welcome token=sk_browser_secret_99887766",
+                "elements": [{
+                    "ref": "@e1",
+                    "role": "button",
+                    "tag": "button",
+                    "text": "Submit",
+                    "selector": "#submit-btn",
+                    "rect": { "x": 10, "y": 20, "width": 80, "height": 32 }
+                }]
+            });
+            if want_som {
+                out["som_screenshot"] = json!({
+                    "ok": true,
+                    "som": true,
+                    "mark_count": 1,
+                    "preview_url": "/api/browser/captures/cap_som_01.png"
+                });
+            }
+            Ok(out)
+        })
+    }
+
+    fn act(
+        &self,
+        req: orlo_core::embedded_browser::BrowserActReq,
+    ) -> orlo_core::embedded_browser::BrowserFuture<'_> {
+        Box::pin(async move {
+            if req.action == "warmup" {
+                return Err(orlo_core::embedded_browser::BrowserErrorCode::NotReady
+                    .err("WebView 尚未就绪"));
+            }
+            if req.action == "fail_diag" {
+                return Ok(json!({
+                    "ok": false,
+                    "code": "element_not_found",
+                    "error": "target missing",
+                    "tab_id": "tab_1",
+                    "failed_step": 1,
+                    "failed_action": "click",
+                    "diagnostics": {
+                        "url": "https://example.com",
+                        "title": "Example",
+                        "visible_elements": [{ "ref": "@e1", "role": "button", "text": "Submit" }],
+                        "failure_screenshot": {
+                            "filename": "cap_fail_01.png",
+                            "preview_url": "/api/browser/captures/cap_fail_01.png"
+                        }
+                    }
+                }));
+            }
+            if req.action == "wait_for_network_idle" {
+                return Ok(json!({
+                    "ok": true,
+                    "tab_id": req.tab_id.unwrap_or_else(|| "tab_1".to_string()),
+                    "action": "wait_for_network_idle",
+                    "idle_ms": req.idle_ms.unwrap_or(500)
+                }));
+            }
+            let tid = req.tab_id.unwrap_or_else(|| "tab_1".to_string());
+            let mut out = if let Some(steps) = req.actions.filter(|s| !s.is_empty()) {
+                let results: Vec<Value> = steps
+                    .into_iter()
+                    .map(|s| json!({ "ok": true, "tab_id": tid, "action": s.action, "target_ref": s.target_ref }))
+                    .collect();
+                json!({
+                    "ok": true,
+                    "tab_id": tid,
+                    "batch": true,
+                    "executed": results.len(),
+                    "results": results
+                })
+            } else {
+                json!({
+                    "ok": true,
+                    "tab_id": tid,
+                    "action": req.action,
+                    "target_ref": req.target_ref
+                })
+            };
+            if req.snapshot_after == Some(true) {
+                out["snapshot"] = json!({
+                    "tab_id": tid,
+                    "url": "https://example.com",
+                    "elements": [{ "ref": "@e1", "role": "button", "text": "Submit" }]
+                });
+            }
+            Ok(out)
+        })
+    }
+
+    fn eval(
+        &self,
+        tab_id: Option<&str>,
+        script: &str,
+    ) -> orlo_core::embedded_browser::BrowserFuture<'_> {
+        let tid = tab_id.unwrap_or("tab_1").to_string();
+        let sc = script.to_string();
+        Box::pin(async move { Ok(json!({ "ok": true, "tab_id": tid, "result": format!("eval:{}", sc) })) })
+    }
+
+    fn console(
+        &self,
+        tab_id: Option<&str>,
+        clear: bool,
+    ) -> orlo_core::embedded_browser::BrowserFuture<'_> {
+        let tid = tab_id.unwrap_or("tab_1").to_string();
+        Box::pin(async move {
+            Ok(json!({
+                "tab_id": tid,
+                "cleared": clear,
+                "entries": [{ "level": "error", "message": "HTTP 500 api_key=sk_console_leak_12345678", "source": "fetch", "timestamp": 1 }],
+                "error_count": if clear { 0 } else { 1 }
+            }))
+        })
+    }
+
+    fn set_viewport(
+        &self,
+        req: orlo_core::embedded_browser::BrowserSetViewportReq,
+    ) -> orlo_core::embedded_browser::BrowserFuture<'_> {
+        Box::pin(async move {
+            let mode = if req.reset.unwrap_or(false) {
+                "auto".to_string()
+            } else {
+                req.mode.unwrap_or_else(|| {
+                    if req.width.is_some() && req.height.is_some() {
+                        "fixed".to_string()
+                    } else {
+                        "auto".to_string()
+                    }
+                })
+            };
+            Ok(json!({
+                "supported": true,
+                "viewport": {
+                    "mode": mode,
+                    "width": req.width,
+                    "height": req.height,
+                    "device_scale_factor": req.device_scale_factor.unwrap_or(1.0),
+                    "mobile": req.mobile.unwrap_or(false),
+                    "auto_fit": req.auto_fit.unwrap_or(true),
+                    "effective_zoom": 1.0
+                }
+            }))
+        })
+    }
+
+    fn screenshot(
+        &self,
+        req: orlo_core::embedded_browser::BrowserScreenshotReq,
+    ) -> orlo_core::embedded_browser::BrowserFuture<'_> {
+        let tid = req.tab_id.unwrap_or_else(|| "tab_1".to_string());
+        let w = req.width.unwrap_or(640);
+        let h = req.height.unwrap_or(480);
+        let offscreen = req.width.is_some() || req.full_page.unwrap_or(false);
+        let dir = self.data_dir.clone();
+        Box::pin(async move {
+            let cap_dir = dir.join("runs").join("browser_captures");
+            fs::create_dir_all(&cap_dir).map_err(|e| e.to_string())?;
+            let mut png = vec![137u8, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13];
+            png.extend_from_slice(b"IHDR");
+            png.extend_from_slice(&w.to_be_bytes());
+            png.extend_from_slice(&h.to_be_bytes());
+            let filename = "cap_mock_01.png";
+            fs::write(cap_dir.join(filename), &png).map_err(|e| e.to_string())?;
+            let mut out = json!({
+                "ok": true,
+                "tab_id": tid,
+                "filename": filename,
+                "width": w,
+                "height": h,
+                "offscreen": offscreen,
+                "viewport_mode": if req.width.is_some() { "fixed" } else { "auto" },
+                "preview_url": format!("/api/browser/captures/{}", filename)
+            });
+            if req.som == Some(true) {
+                out["som"] = json!(true);
+                out["mark_count"] = json!(1);
+                out["marks_legend"] = json!([{ "mark": 1, "ref": "@e1", "role": "button", "text": "Submit" }]);
+            }
+            Ok(out)
+        })
+    }
+
+    fn set_panel_visibility(
+        &self,
+        visible: bool,
+        tab_id: Option<&str>,
+    ) -> orlo_core::embedded_browser::BrowserFuture<'_> {
+        let tid = tab_id.map(String::from);
+        Box::pin(async move {
+            Ok(json!({
+                "ok": true,
+                "visible": visible,
+                "panel_action": if visible { "show" } else { "hide" },
+                "tab_id": tid
+            }))
+        })
+    }
+}
+
+#[tokio::test]
+async fn embedded_browser_http_routes_mcp_tools_privacy_and_capture_guards() {
+    let dir = std::env::temp_dir().join(format!("orlo_browser_test_{}", uuid::Uuid::new_v4()));
+    fs::create_dir_all(dir.join("registry")).unwrap();
+    fs::write(dir.join("registry").join("tools.json"), json!({ "tools": {} }).to_string()).unwrap();
+
+    // 1. Headless mode (embedded_browser: None) returns 503 desktop_browser_unavailable
+    let (l0, _) = bind_sync("127.0.0.1:0".parse().unwrap()).unwrap();
+    let token = "tok_browser_e2e".to_string();
+    let h0 = start_on_listener(
+        l0,
+        ServerConfig {
+            data_dir: dir.clone(),
+            access_token: Some(token.clone()),
+            upstream: Arc::new(StaticUpstream(None)),
+            web_dist_dir: None,
+            acp_manager: None,
+            supervisor: None,
+            embedded_browser: None,
+        },
+    )
+    .await
+    .unwrap();
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let auth_hdr = format!("Bearer {}", token);
+    let r_unauth = client
+        .get(format!("{}/api/browser/status", h0.base_url()))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_unauth.status(), StatusCode::UNAUTHORIZED);
+    let r_503 = client
+        .get(format!("{}/api/browser/status", h0.base_url()))
+        .header("Authorization", &auth_hdr)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_503.status(), StatusCode::SERVICE_UNAVAILABLE);
+    h0.signal_shutdown();
+
+    // 2. Desktop mode with MockEmbeddedBrowser mounted
+    let (l1, _) = bind_sync("127.0.0.1:0".parse().unwrap()).unwrap();
+    let h1 = start_on_listener(
+        l1,
+        ServerConfig {
+            data_dir: dir.clone(),
+            access_token: Some(token.clone()),
+            upstream: Arc::new(StaticUpstream(None)),
+            web_dist_dir: None,
+            acp_manager: None,
+            supervisor: None,
+            embedded_browser: Some(Arc::new(MockEmbeddedBrowser {
+                data_dir: dir.clone(),
+            })),
+        },
+    )
+    .await
+    .unwrap();
+    let base = h1.base_url();
+
+    // Direct HTTP routes
+    let st: Value = client
+        .get(format!("{}/api/browser/status", base))
+        .header("Authorization", &auth_hdr)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(st["supported"], json!(true));
+    assert_eq!(st["active_tab_id"], json!("tab_1"));
+
+    // Reject file:// via /api/browser/navigate
+    let bad_nav = client
+        .post(format!("{}/api/browser/navigate", base))
+        .header("Authorization", &auth_hdr)
+        .json(&json!({ "url": "file:///C:/Windows/win.ini" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_nav.status(), StatusCode::BAD_REQUEST);
+
+    // Screenshot writes PNG and GET /api/browser/captures/{filename} serves it while rejecting traversal
+    let shot: Value = client
+        .post(format!("{}/api/browser/screenshot", base))
+        .header("Authorization", &auth_hdr)
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(shot["filename"], json!("cap_mock_01.png"));
+    let cap_resp = client
+        .get(format!("{}/api/browser/captures/cap_mock_01.png", base))
+        .header("Authorization", &auth_hdr)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cap_resp.status(), StatusCode::OK);
+    assert_eq!(
+        cap_resp.headers().get("content-type").and_then(|v| v.to_str().ok()),
+        Some("image/png")
+    );
+    let cap_bad = client
+        .get(format!("{}/api/browser/captures/..%2Fsecret.png", base))
+        .header("Authorization", &auth_hdr)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cap_bad.status(), StatusCode::BAD_REQUEST);
+
+    // Host error codes map to precise HTTP statuses with { ok:false, error, code }
+    let nf = client
+        .post(format!("{}/api/browser/tabs/switch", base))
+        .header("Authorization", &auth_hdr)
+        .json(&json!({ "tab_id": "missing" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(nf.status(), StatusCode::NOT_FOUND);
+    let nf_body: Value = nf.json().await.unwrap();
+    assert_eq!(nf_body["ok"], json!(false));
+    assert_eq!(nf_body["code"], json!("tab_not_found"));
+    assert_eq!(nf_body["error"], json!("未找到标签页: missing"));
+    for (direction, status, code) in [
+        ("stall", StatusCode::GATEWAY_TIMEOUT, "timeout"),
+        ("warmup", StatusCode::SERVICE_UNAVAILABLE, "not_ready"),
+        ("boom", StatusCode::INTERNAL_SERVER_ERROR, "browser_error"),
+    ] {
+        let resp = client
+            .post(format!("{}/api/browser/history", base))
+            .header("Authorization", &auth_hdr)
+            .json(&json!({ "direction": direction }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), status, "direction={}", direction);
+        let body: Value = resp.json().await.unwrap();
+        assert_eq!(body["code"], json!(code));
+        assert_eq!(body["ok"], json!(false));
+    }
+    let empty_tab = client
+        .post(format!("{}/api/browser/tabs/close", base))
+        .header("Authorization", &auth_hdr)
+        .json(&json!({ "tab_id": "  " }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(empty_tab.status(), StatusCode::BAD_REQUEST);
+
+    // Viewport route validation & offscreen wide-resolution screenshot
+    let vp_ok = client
+        .post(format!("{}/api/browser/viewport", base))
+        .header("Authorization", &auth_hdr)
+        .json(&json!({ "mode": "fixed", "width": 1440, "height": 900 }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(vp_ok.status(), StatusCode::OK);
+    let vp_body: Value = vp_ok.json().await.unwrap();
+    assert_eq!(vp_body["viewport"]["mode"], json!("fixed"));
+    assert_eq!(vp_body["viewport"]["width"], json!(1440));
+    let vp_bad = client
+        .post(format!("{}/api/browser/viewport", base))
+        .header("Authorization", &auth_hdr)
+        .json(&json!({ "mode": "fixed", "width": 9999, "height": 900 }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(vp_bad.status(), StatusCode::BAD_REQUEST);
+    let shot_off = client
+        .post(format!("{}/api/browser/screenshot", base))
+        .header("Authorization", &auth_hdr)
+        .json(&json!({ "width": 1440, "height": 900, "full_page": true }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(shot_off.status(), StatusCode::OK);
+    let shot_off_body: Value = shot_off.json().await.unwrap();
+    assert_eq!(shot_off_body["width"], json!(1440));
+    assert_eq!(shot_off_body["height"], json!(900));
+    assert_eq!(shot_off_body["offscreen"], json!(true));
+
+    // Panel visibility HTTP route (show & hide)
+    let panel_show: Value = client
+        .post(format!("{}/api/browser/panel", base))
+        .header("Authorization", &auth_hdr)
+        .json(&json!({ "visible": true, "tab_id": "tab_1" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(panel_show["ok"], json!(true));
+    assert_eq!(panel_show["visible"], json!(true));
+    assert_eq!(panel_show["panel_action"], json!("show"));
+    assert_eq!(panel_show["tab_id"], json!("tab_1"));
+
+    let panel_hide: Value = client
+        .post(format!("{}/api/browser/panel", base))
+        .header("Authorization", &auth_hdr)
+        .json(&json!({ "visible": false }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(panel_hide["ok"], json!(true));
+    assert_eq!(panel_hide["visible"], json!(false));
+    assert_eq!(panel_hide["panel_action"], json!("hide"));
+
+    // 3. MCP orlo_browser_* tools via handle_rpc_message_with_policy (PrivacyGate + readonly triage enforcement)
+    let _env_guard = workflow_api_env_lock().lock().await;
+    std::env::set_var("ORLO_API_URL", &base);
+    std::env::set_var("ORLO_API_TOKEN", &token);
+    let (tx, _) = tokio::sync::broadcast::channel(16);
+    let sup = SupervisorManager::new(dir.clone(), tx.clone());
+    let swarm = Arc::new(orlo_core::swarm::SwarmEngine::new());
+    let engine = orlo_core::engine::RunEngine::new(dir.clone(), sup, swarm, tx);
+    let batch_state = Arc::new(tokio::sync::Mutex::new(
+        orlo_core::batch_tools::BatchToolState::from_env_or_data_dir(&dir),
+    ));
+    let limiter = Arc::new(tokio::sync::Mutex::new(
+        orlo_core::mcp_stdio::McpRateLimiter::default(),
+    ));
+
+    // Read-only policy allows snapshot/console/tabs(list)/screenshot, scrubs secrets, blocks open/act/eval/tabs(close)
+    let ro_policy = orlo_core::mcp_stdio::McpRuntimePolicy {
+        readonly: true,
+        ..Default::default()
+    };
+    let snap_rpc = orlo_core::mcp_stdio::handle_rpc_message_with_policy(
+        &engine,
+        &batch_state,
+        &ro_policy,
+        &limiter,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": { "name": "orlo_browser_snapshot", "arguments": {} }
+        }),
+    )
+    .await
+    .unwrap();
+    let snap_text = snap_rpc["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(!snap_text.contains("sk_browser_secret_99887766"));
+    assert!(snap_text.contains("[REDACTED_SECRET]"));
+    let snap_json: Value = serde_json::from_str(snap_text).unwrap();
+    assert_eq!(snap_json["untrusted_web_content"], json!(true));
+
+    // Non-headless host errors keep their own code (only desktop_browser_unavailable means headless)
+    let warm_rpc = orlo_core::mcp_stdio::handle_rpc_message_with_policy(
+        &engine,
+        &batch_state,
+        &orlo_core::mcp_stdio::McpRuntimePolicy::default(),
+        &limiter,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "tools/call",
+            "params": { "name": "orlo_browser_act", "arguments": { "action": "warmup" } }
+        }),
+    )
+    .await
+    .unwrap();
+    let warm_text = warm_rpc["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(!warm_text.contains("desktop_browser_unavailable"), "{}", warm_text);
+    assert!(warm_text.contains("not_ready"), "{}", warm_text);
+
+    let blocked_eval = orlo_core::mcp_stdio::handle_rpc_message_with_policy(
+        &engine,
+        &batch_state,
+        &ro_policy,
+        &limiter,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 12,
+            "method": "tools/call",
+            "params": { "name": "orlo_browser_eval", "arguments": { "script": "document.cookie" } }
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(blocked_eval["result"]["isError"], json!(true));
+
+    let con_rpc = orlo_core::mcp_stdio::handle_rpc_message_with_policy(
+        &engine,
+        &batch_state,
+        &ro_policy,
+        &limiter,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": { "name": "orlo_browser_console", "arguments": { "clear": true } }
+        }),
+    )
+    .await
+    .unwrap();
+    let con_json: Value =
+        serde_json::from_str(con_rpc["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(con_json["cleared"], json!(false), "readonly mode must never clear console");
+    assert!(!con_json.to_string().contains("sk_console_leak_12345678"));
+
+    let blocked_act = orlo_core::mcp_stdio::handle_rpc_message_with_policy(
+        &engine,
+        &batch_state,
+        &ro_policy,
+        &limiter,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": { "name": "orlo_browser_act", "arguments": { "action": "click", "target_ref": "@e1" } }
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(blocked_act["result"]["isError"], json!(true));
+
+    // Full policy allows open, act, eval
+    let rw_policy = orlo_core::mcp_stdio::McpRuntimePolicy::default();
+    let act_rpc = orlo_core::mcp_stdio::handle_rpc_message_with_policy(
+        &engine,
+        &batch_state,
+        &rw_policy,
+        &limiter,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": { "name": "orlo_browser_act", "arguments": { "action": "click", "target_ref": "@e1" } }
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(act_rpc["result"]["isError"], json!(false));
+
+    let eval_rpc = orlo_core::mcp_stdio::handle_rpc_message_with_policy(
+        &engine,
+        &batch_state,
+        &rw_policy,
+        &limiter,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": { "name": "orlo_browser_eval", "arguments": { "script": "1+1" } }
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(eval_rpc["result"]["isError"], json!(false));
+    assert!(eval_rpc["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("eval:1+1"));
+    let eval_json: Value =
+        serde_json::from_str(eval_rpc["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(eval_json["untrusted_web_content"], json!(true));
+
+    // orlo_browser_open reveal propagation (false vs omitted default true)
+    let open_silent = orlo_core::mcp_stdio::handle_rpc_message_with_policy(
+        &engine,
+        &batch_state,
+        &rw_policy,
+        &limiter,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "tools/call",
+            "params": { "name": "orlo_browser_open", "arguments": { "url": "https://example.com", "reveal": false } }
+        }),
+    )
+    .await
+    .unwrap();
+    let open_silent_json: Value =
+        serde_json::from_str(open_silent["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(open_silent_json["reveal"], json!(false));
+
+    let open_default = orlo_core::mcp_stdio::handle_rpc_message_with_policy(
+        &engine,
+        &batch_state,
+        &rw_policy,
+        &limiter,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "tools/call",
+            "params": { "name": "orlo_browser_open", "arguments": { "url": "https://example.com" } }
+        }),
+    )
+    .await
+    .unwrap();
+    let open_default_json: Value =
+        serde_json::from_str(open_default["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(open_default_json["reveal"], json!(true));
+
+    // orlo_browser_tabs show allowed in readonly & full; hide blocked in readonly & allowed in full
+    let show_ro = orlo_core::mcp_stdio::handle_rpc_message_with_policy(
+        &engine,
+        &batch_state,
+        &ro_policy,
+        &limiter,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 8,
+            "method": "tools/call",
+            "params": { "name": "orlo_browser_tabs", "arguments": { "action": "show", "tab_id": "tab_1" } }
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(show_ro["result"]["isError"], json!(false));
+    let show_ro_json: Value =
+        serde_json::from_str(show_ro["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(show_ro_json["panel_action"], json!("show"));
+
+    let hide_ro = orlo_core::mcp_stdio::handle_rpc_message_with_policy(
+        &engine,
+        &batch_state,
+        &ro_policy,
+        &limiter,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 9,
+            "method": "tools/call",
+            "params": { "name": "orlo_browser_tabs", "arguments": { "action": "hide" } }
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(hide_ro["result"]["isError"], json!(true));
+
+    let hide_rw = orlo_core::mcp_stdio::handle_rpc_message_with_policy(
+        &engine,
+        &batch_state,
+        &rw_policy,
+        &limiter,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "tools/call",
+            "params": { "name": "orlo_browser_tabs", "arguments": { "action": "hide" } }
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(hide_rw["result"]["isError"], json!(false));
+    let hide_rw_json: Value =
+        serde_json::from_str(hide_rw["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(hide_rw_json["panel_action"], json!("hide"));
+
+    // orlo_browser_act batch sequence + snapshot_after
+    let batch_rpc = orlo_core::mcp_stdio::handle_rpc_message_with_policy(
+        &engine,
+        &batch_state,
+        &rw_policy,
+        &limiter,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 13,
+            "method": "tools/call",
+            "params": {
+                "name": "orlo_browser_act",
+                "arguments": {
+                    "actions": [
+                        { "action": "click", "target_ref": "@e1" },
+                        { "action": "press", "key": "Enter" }
+                    ],
+                    "snapshot_after": true
+                }
+            }
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(batch_rpc["result"]["isError"], json!(false));
+    let batch_json: Value =
+        serde_json::from_str(batch_rpc["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(batch_json["batch"], json!(true));
+    assert_eq!(batch_json["executed"], json!(2));
+    assert!(batch_json["snapshot"].is_object());
+
+    // orlo_browser_snapshot with include_ax_tree + som
+    let snap_som_rpc = orlo_core::mcp_stdio::handle_rpc_message_with_policy(
+        &engine,
+        &batch_state,
+        &ro_policy,
+        &limiter,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 14,
+            "method": "tools/call",
+            "params": { "name": "orlo_browser_snapshot", "arguments": { "include_ax_tree": true, "som": true } }
+        }),
+    )
+    .await
+    .unwrap();
+    let snap_som_json: Value =
+        serde_json::from_str(snap_som_rpc["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(snap_som_json["include_ax_tree"], json!(true));
+    assert_eq!(snap_som_json["ax_elements_added"], json!(1));
+    assert_eq!(snap_som_json["som_screenshot"]["som"], json!(true));
+
+    // orlo_browser_screenshot with som=true
+    let shot_som_rpc = orlo_core::mcp_stdio::handle_rpc_message_with_policy(
+        &engine,
+        &batch_state,
+        &ro_policy,
+        &limiter,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 15,
+            "method": "tools/call",
+            "params": { "name": "orlo_browser_screenshot", "arguments": { "som": true } }
+        }),
+    )
+    .await
+    .unwrap();
+    let shot_som_json: Value =
+        serde_json::from_str(shot_som_rpc["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(shot_som_json["som"], json!(true));
+    assert_eq!(shot_som_json["untrusted_web_content"], json!(true));
+    assert_eq!(shot_som_json["mark_count"], json!(1));
+    assert_eq!(shot_som_json["marks_legend"][0]["ref"], json!("@e1"));
+
+    // orlo_browser_act wait_for_network_idle
+    let idle_rpc = orlo_core::mcp_stdio::handle_rpc_message_with_policy(
+        &engine,
+        &batch_state,
+        &rw_policy,
+        &limiter,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 16,
+            "method": "tools/call",
+            "params": { "name": "orlo_browser_act", "arguments": { "action": "wait_for_network_idle", "idle_ms": 400 } }
+        }),
+    )
+    .await
+    .unwrap();
+    let idle_json: Value =
+        serde_json::from_str(idle_rpc["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(idle_json["action"], json!("wait_for_network_idle"));
+    assert_eq!(idle_json["idle_ms"], json!(400));
+
+    // Rich failure diagnostics preserve HTTP 404 status AND pass through MCP error mapping
+    let fail_http = client
+        .post(format!("{}/api/browser/act", base))
+        .header("Authorization", &auth_hdr)
+        .json(&json!({ "action": "fail_diag" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(fail_http.status(), StatusCode::NOT_FOUND);
+    let fail_http_body: Value = fail_http.json().await.unwrap();
+    assert_eq!(fail_http_body["diagnostics"]["visible_elements"][0]["ref"], json!("@e1"));
+    assert_eq!(
+        fail_http_body["diagnostics"]["failure_screenshot"]["filename"],
+        json!("cap_fail_01.png")
+    );
+
+    let fail_mcp = orlo_core::mcp_stdio::handle_rpc_message_with_policy(
+        &engine,
+        &batch_state,
+        &rw_policy,
+        &limiter,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 17,
+            "method": "tools/call",
+            "params": { "name": "orlo_browser_act", "arguments": { "action": "fail_diag" } }
+        }),
+    )
+    .await
+    .unwrap();
+    let fail_mcp_json: Value =
+        serde_json::from_str(fail_mcp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(fail_mcp_json["code"], json!("element_not_found"));
+    assert_eq!(fail_mcp_json["diagnostics"]["visible_elements"][0]["ref"], json!("@e1"));
+    assert_eq!(
+        fail_mcp_json["diagnostics"]["failure_screenshot"]["preview_url"],
+        json!("/api/browser/captures/cap_fail_01.png")
+    );
+
+    std::env::remove_var("ORLO_API_URL");
+    std::env::remove_var("ORLO_API_TOKEN");
+    drop(_env_guard);
+
+    h1.signal_shutdown();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn browser_scoped_tokens_ssrf_and_self_loop_guards() {
+    let dir = make_temp_repo();
+    let mock_host: Arc<dyn orlo_core::embedded_browser::EmbeddedBrowserHost> =
+        Arc::new(MockEmbeddedBrowser {
+            data_dir: dir.clone(),
+        });
+    let (listener, _) = bind_sync("127.0.0.1:0".parse().unwrap()).unwrap();
+    let handle = start_on_listener(
+        listener,
+        ServerConfig {
+            data_dir: dir.clone(),
+            access_token: Some("master-secret-999".to_string()),
+            upstream: Arc::new(StaticUpstream(None)),
+            web_dist_dir: None,
+            acp_manager: None,
+            supervisor: None,
+            embedded_browser: Some(mock_host),
+        },
+    )
+    .await
+    .unwrap();
+    let base = handle.base_url();
+    let rw_tok = handle.browser_rw_token.clone();
+    let ro_tok = handle.browser_ro_token.clone();
+    let self_port = handle.local_addr.port();
+    assert!(rw_tok.starts_with(orlo_core::embedded_browser::BROWSER_RW_TOKEN_PREFIX));
+    assert!(ro_tok.starts_with(orlo_core::embedded_browser::BROWSER_RO_TOKEN_PREFIX));
+
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    // RW browser token: allowed on /api/browser/*, 403 on all other /api/* admin routes
+    assert_eq!(
+        client
+            .get(format!("{}/api/browser/status", base))
+            .bearer_auth(&rw_tok)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        client
+            .post(format!("{}/api/browser/open", base))
+            .bearer_auth(&rw_tok)
+            .json(&json!({ "url": "http://127.0.0.1:5173/" }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    for forbidden_path in [
+        "/api/health",
+        "/api/settings",
+        "/api/overview",
+    ] {
+        let resp = client
+            .get(format!("{}{}", base, forbidden_path))
+            .bearer_auth(&rw_tok)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{}", forbidden_path);
+        let body: Value = resp.json().await.unwrap();
+        assert_eq!(body["code"], "browser_scope_forbidden");
+    }
+    let approve_resp = client
+        .post(format!("{}/api/runs/r1/approve", base))
+        .bearer_auth(&rw_tok)
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(approve_resp.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        approve_resp.json::<Value>().await.unwrap()["code"],
+        "browser_scope_forbidden"
+    );
+
+    // Non-browser endpoints such as /api/settings are forbidden for browser tokens, allowed for master token
+    for tok in [&rw_tok, &ro_tok] {
+        let resp = client
+            .get(format!("{}/api/settings", base))
+            .bearer_auth(tok)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    }
+    let master_settings = client
+        .get(format!("{}/api/settings", base))
+        .bearer_auth("master-secret-999")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(master_settings.status(), StatusCode::OK);
+
+    // RO browser token: allowed reads + show panel, 403 on writes, clear=true, visible=false, and non-browser routes
+    assert_eq!(
+        client
+            .get(format!("{}/api/browser/status", base))
+            .bearer_auth(&ro_tok)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        client
+            .post(format!("{}/api/browser/snapshot", base))
+            .bearer_auth(&ro_tok)
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        client
+            .post(format!("{}/api/browser/console", base))
+            .bearer_auth(&ro_tok)
+            .json(&json!({ "clear": false }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        client
+            .post(format!("{}/api/browser/screenshot", base))
+            .bearer_auth(&ro_tok)
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        client
+            .post(format!("{}/api/browser/panel", base))
+            .bearer_auth(&ro_tok)
+            .json(&json!({ "visible": true }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+
+    for (path, payload) in [
+        ("/api/browser/open", json!({ "url": "http://127.0.0.1:5173/" })),
+        ("/api/browser/act", json!({ "action": "click", "target_ref": "@e1" })),
+        ("/api/browser/eval", json!({ "script": "1+1" })),
+        ("/api/browser/console", json!({ "clear": true })),
+        ("/api/browser/panel", json!({ "visible": false })),
+    ] {
+        let resp = client
+            .post(format!("{}{}", base, path))
+            .bearer_auth(&ro_tok)
+            .json(&payload)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN, "RO must deny {}", path);
+        let body: Value = resp.json().await.unwrap();
+        assert_eq!(body["code"], "browser_readonly_forbidden");
+    }
+    assert_eq!(
+        client
+            .get(format!("{}/api/settings", base))
+            .bearer_auth(&ro_tok)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+
+    // SSRF & self-loop rejection via HTTP route
+    for bad_url in [
+        "http://169.254.169.254/latest/meta-data/".to_string(),
+        format!("http://127.0.0.1:{}/api/overview", self_port),
+        format!("http://localhost:{}/api/health", self_port),
+        "http://[::ffff:169.254.169.254]/".to_string(),
+    ] {
+        let resp = client
+            .post(format!("{}/api/browser/open", base))
+            .bearer_auth(&rw_tok)
+            .json(&json!({ "url": bad_url }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "expected 400 for {}", bad_url);
+        assert_eq!(resp.json::<Value>().await.unwrap()["code"], "invalid_input");
+    }
+
+    handle.signal_shutdown();
+
+    // Forged browser token prefix must return 401 even when master access_token is empty
+    let (l2, _) = bind_sync("127.0.0.1:0".parse().unwrap()).unwrap();
+    let h2 = start_on_listener(
+        l2,
+        ServerConfig {
+            data_dir: dir.clone(),
+            access_token: None,
+            upstream: Arc::new(StaticUpstream(None)),
+            web_dist_dir: None,
+            acp_manager: None,
+            supervisor: None,
+            embedded_browser: None,
+        },
+    )
+    .await
+    .unwrap();
+    let b2 = h2.base_url();
+    for fake in ["orlob_rw_fake", "orlob_ro_fake"] {
+        let resp = client
+            .get(format!("{}/api/browser/status", b2))
+            .bearer_auth(fake)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(resp.json::<Value>().await.unwrap()["code"], "browser_unauthorized");
+    }
+    h2.signal_shutdown();
+    let _ = fs::remove_dir_all(&dir);
+}
+

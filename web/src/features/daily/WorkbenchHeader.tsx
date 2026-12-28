@@ -1,21 +1,31 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   Brain,
   Check,
   Edit3,
-  GitFork,
   Loader2,
   PanelRightClose,
   PanelRightOpen,
   RefreshCw,
 } from "lucide-react";
 import { api } from "../../api/client";
+import { OrchestratorProfileIcon } from "../../utils/orchestratorIcons";
 import { BranchWorktreePopover } from "../../components/BranchWorktreePopover";
 import { MorphActionButton, type MorphButtonStatus } from "../../components/MorphActionButton";
+import { openPluginFloatingWindow } from "../../components/PluginDockBar";
+import { renderPluginIcon } from "../../components/PluginMiniWidget";
 import { ProjectPickerPopover } from "../../components/ProjectPickerPopover";
 import { SelectPopover } from "../../components/SelectPopover";
 import { SessionOverviewPopover } from "../../components/SessionOverviewPopover";
+import { makePluginWorkbenchTab, useGraphStore } from "../../stores/graphStore";
+import {
+  resolveHeaderVisible,
+  resolvePluginHeaderAction,
+  usePluginUiStore,
+} from "../../stores/pluginUiStore";
+import { useRunStore } from "../../stores/runStore";
 import { NO_PROJECT_ID } from "../../stores/workbenchStore";
+import { useWindowStore } from "../../stores/windowStore";
 import {
   getHomeLayoutOptions,
   saveUiPrefs,
@@ -28,6 +38,7 @@ import type {
   BackgroundTaskItem,
   DelegationItem,
   OrchestratorProfile,
+  PluginInfo,
   ProjectInfo,
   SupervisorSessionDetail,
 } from "../../types";
@@ -87,6 +98,14 @@ export interface WorkbenchHeaderProps {
   activeSubSessionId: string | null;
   onOpenSubSession: (dlg: DelegationItem) => void;
   onStopDelegation: (dlg: DelegationItem) => Promise<void>;
+  swarmBoardsCount?: number;
+  swarmBoardActiveCount?: number;
+  isSwarmProfile?: boolean;
+  swarmBoardOpen?: boolean;
+  onOpenSwarmBoard?: (tab?: "overview" | "graph" | "board" | "roster") => void;
+  onCloseSwarmBoard?: () => void;
+  activePluginSplitId?: string | null;
+  onTogglePluginSplit?: (plugin: PluginInfo) => void;
   showToast: (msg: string, tone?: "ok" | "error" | "info") => void;
 }
 
@@ -174,10 +193,39 @@ export const WorkbenchHeader: React.FC<WorkbenchHeaderProps> = ({
   activeSubSessionId,
   onOpenSubSession,
   onStopDelegation,
+  swarmBoardsCount = 0,
+  swarmBoardActiveCount = 0,
+  isSwarmProfile = false,
+  swarmBoardOpen = false,
+  onOpenSwarmBoard,
+  onCloseSwarmBoard,
+  activePluginSplitId = null,
+  onTogglePluginSplit,
   showToast,
 }) => {
   const { locale, t, pick } = useI18n();
   const homeLayoutOptions = getHomeLayoutOptions(locale);
+  const overview = useRunStore((s) => s.overview);
+  const activeTab = useGraphStore((s) => s.activeTab);
+  const setActiveTab = useGraphStore((s) => s.setActiveTab);
+  const headerVisible = usePluginUiStore((s) => s.headerVisible);
+  const openDockPopoverId = usePluginUiStore((s) => s.openDockPopoverId);
+  const setOpenDockPopoverId = usePluginUiStore((s) => s.setOpenDockPopoverId);
+  const togglePluginSplitPane = usePluginUiStore((s) => s.togglePluginSplitPane);
+  const openWindows = useWindowStore((s) => s.windows);
+  const focusWindow = useWindowStore((s) => s.focusWindow);
+
+  const headerPlugins = useMemo(() => {
+    const list = (overview?.plugins || []) as PluginInfo[];
+    return list
+      .filter((p) => resolveHeaderVisible(p, headerVisible))
+      .sort((a, b) => {
+        const ao = typeof a.ui?.header_order === "number" ? a.ui.header_order : 100;
+        const bo = typeof b.ui?.header_order === "number" ? b.ui.header_order : 100;
+        if (ao !== bo) return ao - bo;
+        return (a.label || a.tool_id || "").localeCompare(b.label || b.tool_id || "");
+      });
+  }, [overview?.plugins, headerVisible]);
   const [editingTitle, setEditingTitle] = useState(false);
   const [titleDraft, setTitleDraft] = useState("");
   const [widthMenuOpen, setWidthMenuOpen] = useState(false);
@@ -428,39 +476,50 @@ export const WorkbenchHeader: React.FC<WorkbenchHeaderProps> = ({
       </div>
 
       <div className="ade-header-right">
-        {activeThreadId && orchProfiles.length > 0 && (
-          <SelectPopover
-            size="xs"
-            preferDirection="down"
-            minMenuWidth={280}
-            maxMenuWidth={380}
-            ariaLabel="切换模型编排模式"
-            leadingIcon={<GitFork size={12.5} className="ade-header-orch-ico" />}
-            className={`ade-header-orch ${orchProfileId !== "single" ? "is-multi" : ""}`}
-            title={`编排模式：${shortOrchLabel(
-              orchProfiles.find((p) => p.id === orchProfileId)?.name || orchProfileId
-            )} · 点击切换当前会话的多 ACP 模型编排`}
-            value={orchProfileId}
-            options={orchProfiles.map((p) => ({
-              value: p.id,
-              label: p.name,
-              shortLabel: shortOrchLabel(p.name),
-              subtitle: p.description,
-            }))}
-            onChange={(val) => {
-              setOrchProfileId(val);
-              void api
-                .setSessionOrchestratorProfile(activeThreadId, val)
-                .then(() =>
-                  showToast(
-                    `已切换编排模式：${shortOrchLabel(orchProfiles.find((p) => p.id === val)?.name || val)}`,
-                    "ok"
+        {activeThreadId && orchProfiles.length > 0 && (() => {
+          const curProf = orchProfiles.find((p) => p.id === orchProfileId);
+          return (
+            <SelectPopover
+              size="xs"
+              preferDirection="down"
+              minMenuWidth={280}
+              maxMenuWidth={380}
+              ariaLabel="切换模型编排模式"
+              leadingIcon={
+                <OrchestratorProfileIcon
+                  icon={curProf?.icon}
+                  mode={curProf?.mode}
+                  size={12.5}
+                  className="ade-header-orch-ico"
+                />
+              }
+              className={`ade-header-orch ${orchProfileId !== "single" ? "is-multi" : ""}`}
+              title={`编排模式：${shortOrchLabel(
+                curProf?.name || orchProfileId
+              )} · 点击切换当前会话的多 ACP 模型编排`}
+              value={orchProfileId}
+              options={orchProfiles.map((p) => ({
+                value: p.id,
+                label: p.name,
+                shortLabel: shortOrchLabel(p.name),
+                subtitle: p.description,
+                icon: <OrchestratorProfileIcon icon={p.icon} mode={p.mode} size={13} />,
+              }))}
+              onChange={(val) => {
+                setOrchProfileId(val);
+                void api
+                  .setSessionOrchestratorProfile(activeThreadId, val)
+                  .then(() =>
+                    showToast(
+                      `已切换编排模式：${shortOrchLabel(orchProfiles.find((p) => p.id === val)?.name || val)}`,
+                      "ok"
+                    )
                   )
-                )
-                .catch(() => {});
-            }}
-          />
-        )}
+                  .catch(() => {});
+              }}
+            />
+          );
+        })()}
 
         {activeThreadId && messagesCount >= 2 && (
           <MorphActionButton
@@ -663,6 +722,116 @@ export const WorkbenchHeader: React.FC<WorkbenchHeaderProps> = ({
             </div>
           )}
         </div>
+
+        {headerPlugins.map((p) => {
+          const pid = p.tool_id || p.id || "";
+          const action = resolvePluginHeaderAction(p);
+          const win = openWindows.find((w) => w.id === `plugin-console-${pid}`);
+          const isActive =
+            action === "split_pane"
+              ? activePluginSplitId === pid
+              : action === "floating"
+                ? Boolean(win && !win.minimized)
+                : action === "popover"
+                  ? openDockPopoverId === pid
+                  : activeTab === makePluginWorkbenchTab(pid);
+          const label =
+            (p.ui?.header_label || "").trim() ||
+            (p.ui?.split_pane_title || "").trim() ||
+            (p.label || "").trim() ||
+            pid;
+          const iconName = p.ui?.header_icon || p.ui?.nav_icon;
+          return (
+            <button
+              key={pid}
+              type="button"
+              className={`btn btn-xs btn-ghost ade-header-icon-btn ${
+                isActive ? "ade-header-toggle-active is-active" : ""
+              }`}
+              data-testid={`header-plugin-btn-${pid}`}
+              aria-pressed={isActive}
+              aria-label={label}
+              title={label}
+              onClick={() => {
+                if (action === "split_pane") {
+                  if (onTogglePluginSplit) {
+                    onTogglePluginSplit(p);
+                  } else {
+                    togglePluginSplitPane(pid);
+                  }
+                  return;
+                }
+                if (action === "floating") {
+                  if (win) {
+                    focusWindow(win.id);
+                  } else {
+                    openPluginFloatingWindow(p);
+                  }
+                  return;
+                }
+                if (action === "popover") {
+                  setOpenDockPopoverId(openDockPopoverId === pid ? null : pid);
+                  return;
+                }
+                setActiveTab(makePluginWorkbenchTab(pid));
+              }}
+            >
+              {renderPluginIcon(iconName, pid, 14)}
+            </button>
+          );
+        })}
+
+        {onOpenSwarmBoard &&
+          (orchProfileId !== "single" ||
+            isSwarmProfile ||
+            swarmBoardsCount > 0 ||
+            swarmBoardOpen ||
+            bgTasks.length > 0 ||
+            delegations.length > 0) && (() => {
+            const runningBgCount = bgTasks.filter((t) => t.status === "running").length;
+            const badgeCount =
+              isSwarmProfile && swarmBoardActiveCount > 0
+                ? swarmBoardActiveCount
+                : runningBgCount > 0
+                  ? runningBgCount
+                  : 0;
+            const targetTab = isSwarmProfile && swarmBoardsCount > 0 ? "graph" : "overview";
+            const tooltip = swarmBoardOpen
+              ? pick("关闭右侧协作分栏", "Close collaboration split pane")
+              : isSwarmProfile
+                ? pick("打开编排总视图 / 蜂群分栏", "Open SwarmBoard & overview split pane")
+                : pick("打开编排总视图 / 协作分栏", "Open orchestration overview split pane");
+            return (
+              <button
+                type="button"
+                className={`btn btn-xs btn-ghost ade-header-icon-btn ade-header-swarm-btn ${
+                  swarmBoardOpen ? "ade-header-toggle-active is-active" : ""
+                }`}
+                data-testid="header-swarm-board-btn"
+                aria-pressed={swarmBoardOpen}
+                aria-label={tooltip}
+                title={tooltip}
+                onClick={() => {
+                  if (swarmBoardOpen && onCloseSwarmBoard) {
+                    onCloseSwarmBoard();
+                  } else {
+                    onOpenSwarmBoard(targetTab);
+                  }
+                }}
+              >
+                {swarmBoardOpen ? (
+                  <PanelRightClose size={14} strokeWidth={1.85} aria-hidden="true" />
+                ) : (
+                  <PanelRightOpen size={14} strokeWidth={1.85} aria-hidden="true" />
+                )}
+                {badgeCount > 0 && (
+                  <span className="ade-header-swarm-badge mono" aria-hidden="true">
+                    {badgeCount}
+                  </span>
+                )}
+              </button>
+            );
+          })()}
 
         {(activeProject?.is_git || diffFilesCount > 0 || hasQaOutput) && (
           <button

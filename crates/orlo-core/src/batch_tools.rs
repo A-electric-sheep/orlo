@@ -1391,14 +1391,15 @@ fn code_touches_sensitive_target(code: &str) -> Option<&'static str> {
         "runtime.db",
         "memory.db",
         "local.overrides.json",
-        "runs/",
-        "runs\\",
         ".env.local",
         "id_rsa",
     ] {
         if low.contains(needle) {
             return Some(needle);
         }
+    }
+    if crate::supervisor::has_disallowed_runs_reference(code) {
+        return Some("runs/");
     }
     None
 }

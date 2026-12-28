@@ -358,6 +358,20 @@ export const useRunStore = create<RunState>((set, get) => ({
           }, 220);
           return;
         }
+        if (type === "swarm_board_message" || type === "swarm_member_state") {
+          if (typeof window !== "undefined") {
+            window.dispatchEvent(
+              new CustomEvent("wf:swarm_board_event", {
+                detail: { type, ...payload },
+              })
+            );
+          }
+          if (delegationRefreshDebounce) clearTimeout(delegationRefreshDebounce);
+          delegationRefreshDebounce = setTimeout(() => {
+            void useWorkbenchStore.getState().refreshDelegations();
+          }, 260);
+          return;
+        }
         if (type === "supervisor_updated") {
           const sid = typeof payload.session_id === "string" ? payload.session_id : "";
           const st = typeof payload.status === "string" ? payload.status : "";

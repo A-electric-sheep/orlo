@@ -489,6 +489,79 @@ export const api = {
       { method: "POST", body: JSON.stringify(body) }
     ),
 
+  // Heterogeneous Swarm Board
+  listSwarmBoards: (parentSessionId?: string) => {
+    const qs = parentSessionId
+      ? `?parent_session_id=${encodeURIComponent(parentSessionId)}`
+      : "";
+    return apiFetch<{ ok: boolean; boards: import("../types").SwarmBoardSummary[] }>(
+      `/api/swarm/boards${qs}`
+    );
+  },
+  spawnSwarmBoard: (body: import("../types").SwarmBoardSpawnRequest) =>
+    apiFetch<{
+      ok: boolean;
+      scope_id: string;
+      approval_mode?: string;
+      members_spawned: number;
+      initial_post?: any;
+      board: import("../types").SwarmBoardSnapshot;
+    }>("/api/swarm/boards/spawn", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  getSwarmBoard: (
+    scopeId: string,
+    opts?: { since_seq?: number; limit?: number; reader?: string }
+  ) => {
+    const qs = new URLSearchParams();
+    qs.set("since_seq", String(opts?.since_seq ?? 0));
+    qs.set("limit", String(opts?.limit ?? 200));
+    if (opts?.reader) qs.set("reader", opts.reader);
+    return apiFetch<import("../types").SwarmBoardSnapshot>(
+      `/api/swarm/boards/${encodeURIComponent(scopeId)}?${qs.toString()}`
+    );
+  },
+  postSwarmBoard: (
+    scopeId: string,
+    body: {
+      author?: string;
+      kind?: string;
+      body: string;
+      mentions?: string[];
+      artifacts?: string[];
+    }
+  ) =>
+    apiFetch<{
+      ok: boolean;
+      scope_id: string;
+      message: import("../types").SwarmBoardMessage;
+      woken_members: string[];
+      blocked_mentions: any[];
+      fuse_escalated: boolean;
+      mentions_coordinator: boolean;
+    }>(`/api/swarm/boards/${encodeURIComponent(scopeId)}/post`, {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  controlSwarmBoard: (
+    scopeId: string,
+    body: {
+      target_member?: string;
+      action: import("../types").SwarmBoardControlAction;
+    }
+  ) =>
+    apiFetch<{
+      ok: boolean;
+      scope_id: string;
+      action: string;
+      affected_members: string[];
+      board: import("../types").SwarmBoardSnapshot;
+    }>(`/api/swarm/boards/${encodeURIComponent(scopeId)}/control`, {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+
   // Local Memory Bank
   listMemories: async (params?: {
     scope?: MemoryScope | string;
@@ -1110,13 +1183,13 @@ export const api = {
     apiFetch<{ ok: boolean; reports: import("../types").EvalReport[] }>("/api/eval/reports"),
   listOrchestratorJobs: () =>
     apiFetch<{ ok: boolean; jobs: any[] }>("/api/orchestrator/jobs"),
-  steerSubagent: (delegationId: string, text: string, cancelFirst = false) =>
+  steerSubagent: (subSessionId: string, message: string, mode: "steer" | "queue" = "steer") =>
     apiFetch<any>("/api/orchestrator/steer", {
       method: "POST",
       body: JSON.stringify({
-        delegation_id: delegationId,
-        text,
-        cancel_first: cancelFirst,
+        sub_session_id: subSessionId,
+        message,
+        mode,
       }),
     }),
   cancelSession: (sessionId: string, force = false) =>

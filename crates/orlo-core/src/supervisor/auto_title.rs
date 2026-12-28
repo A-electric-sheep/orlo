@@ -51,13 +51,90 @@ pub(super) fn truncate_clean(s: &str, max_chars: usize) -> String {
     format!("{}…", head.trim_end())
 }
 
-pub(crate) fn sanitize_generated_title(raw: &str) -> Option<String> {
-    // Strip accidental <think>...</think> blocks emitted by reasoning models.
-    let stripped = if let Ok(re) = Regex::new(r"(?is)<think>.*?</think>") {
+fn title_char_display_cols(c: char) -> usize {
+    if matches!(
+        c as u32,
+        0x1100..=0x115F
+            | 0x2E80..=0xA4CF
+            | 0xAC00..=0xD7A3
+            | 0xF900..=0xFAFF
+            | 0xFE10..=0xFE19
+            | 0xFE30..=0xFE6F
+            | 0xFF00..=0xFF60
+            | 0xFFE0..=0xFFE6
+            | 0x20000..=0x2FFFD
+            | 0x30000..=0x3FFFD
+    ) {
+        2
+    } else {
+        1
+    }
+}
+
+/// Smart title length cap to keep top headers clean and readable:
+/// - CJK titles: <= 24 visual display columns (<= 12 CJK chars); trims with `…` at 22 cols.
+/// - Latin/English titles: <= 24 characters, snapping cleanly to word boundary when possible.
+pub(super) fn truncate_title_smart(s: &str) -> String {
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if has_cjk(trimmed) {
+        let total_cols: usize = trimmed.chars().map(title_char_display_cols).sum();
+        if total_cols <= 24 {
+            return trimmed.to_string();
+        }
+        let mut out = String::new();
+        let mut cols = 0usize;
+        for ch in trimmed.chars() {
+            let w = title_char_display_cols(ch);
+            if cols + w > 22 {
+                break;
+            }
+            out.push(ch);
+            cols += w;
+        }
+        let clean_head = out
+            .trim_end_matches(|c: char| {
+                c.is_whitespace() || matches!(c, '，' | ',' | '、' | '·' | '-' | ':' | '：' | '（' | '(')
+            })
+            .trim_end();
+        return format!("{}…", clean_head);
+    }
+
+    if trimmed.chars().count() <= 24 {
+        return trimmed.to_string();
+    }
+    let slice: String = trimmed.chars().take(25).collect();
+    if let Some(last_space) = slice.rfind(' ') {
+        if last_space >= 10 {
+            let snapped = slice[..last_space]
+                .trim_end_matches(|c: char| matches!(c, ',' | ':' | ';' | '-' | '/' | '(' | '&'));
+            if !snapped.is_empty() {
+                return snapped.to_string();
+            }
+        }
+    }
+    let head: String = trimmed.chars().take(23).collect();
+    format!("{}…", head.trim_end())
+}
+
+pub(crate) fn strip_think_blocks(raw: &str) -> String {
+    let without_closed = if let Ok(re) = Regex::new(r"(?is)<think>.*?</think>") {
         re.replace_all(raw, " ").into_owned()
     } else {
         raw.to_string()
     };
+    if let Ok(re_open) = Regex::new(r"(?is)<think>.*$") {
+        re_open.replace_all(&without_closed, " ").into_owned()
+    } else {
+        without_closed
+    }
+}
+
+pub(crate) fn sanitize_generated_title(raw: &str) -> Option<String> {
+    // Strip accidental <think>...</think> blocks emitted by reasoning models.
+    let stripped = strip_think_blocks(raw);
 
     let mut chosen: Option<String> = None;
     let mut in_fence = false;
@@ -144,7 +221,7 @@ pub(crate) fn sanitize_generated_title(raw: &str) -> Option<String> {
         return None;
     }
 
-    Some(truncate_clean(&s, 28))
+    Some(truncate_title_smart(&s))
 }
 
 pub(super) fn is_substantive_title_prompt(text: &str) -> bool {
@@ -237,7 +314,7 @@ pub(super) fn build_auto_title_prompt(
 请根据以下对话任务内容，概括生成一个简洁、准确的任务标题，用于在侧边栏快速识别该会话。\n\
 严格要求：\n\
 1. 仅输出一行纯文本标题，不要引号、不要书名号、不要“标题：”前缀、不要句号、不要 Markdown、不要任何解释，也不要调用任何工具。\n\
-2. 语言与用户主要输入一致；中文控制在 6~16 个字，英文 3~7 个词。\n\
+2. 语言与用户主要输入一致；中文严格控制在 4~12 个字（最多不超过 12 字），英文严格控制在 2~4 个词（最多不超过 24 个字符）。\n\
 3. 直接提炼核心目标/对象/动作，去掉“帮我”“请问”“需要”“麻烦”等口语前缀。\n\n",
     );
     if let Some(proj) = project_name.map(str::trim).filter(|s| !s.is_empty()) {

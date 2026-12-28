@@ -6,6 +6,7 @@ import {
   ChevronsUpDown,
   Copy,
   Loader2,
+  Lock,
   Maximize2,
   Minimize2,
   PanelRight,
@@ -13,15 +14,27 @@ import {
   Square,
   Terminal,
   Trash2,
+  Unlock,
   X,
   XCircle,
 } from "lucide-react";
 import { api } from "../api/client";
-import type { BackgroundTaskItem, SupervisorSessionDetail } from "../types";
+import { useRunStore } from "../stores/runStore";
+import type {
+  BackgroundTaskItem,
+  DelegationItem,
+  OrchestratorProfile,
+  SupervisorSessionDetail,
+  SwarmBoardSnapshot,
+  SwarmBoardSummary,
+} from "../types";
 import { eventsToMessages } from "../utils/supervisorEvents";
 import { groupMessagesForRender } from "../utils/messageGrouping";
 import { AgentMarkdown } from "./AgentMarkdown";
+import { SwarmBoardPane, formatDurationMMSS } from "./SwarmBoardPane";
 import { TurnTraceGroup } from "./TurnTraceGroup";
+
+export type SplitConsoleTab = "overview" | "graph" | "board" | "roster" | "tasks";
 
 export interface BackgroundTaskSplitPaneProps {
   tasks: BackgroundTaskItem[];
@@ -35,6 +48,26 @@ export interface BackgroundTaskSplitPaneProps {
   onTaskSnapshot?: (task: BackgroundTaskItem) => void;
   onToggleLayout: () => void;
   onClose: () => void;
+  /** Optional SwarmBoard & Mode Overview integration inside the unified split console */
+  activeConsoleTab?: SplitConsoleTab;
+  onChangeConsoleTab?: (tab: SplitConsoleTab) => void;
+  showSwarmTabs?: boolean;
+  /** True only when the active orchestration profile is `swarm_board` */
+  isSwarmMode?: boolean;
+  /** True when user explicitly opted into viewing a historical SwarmBoard while in another mode */
+  replayHistoricalBoard?: boolean;
+  onOpenHistoricalReplay?: () => void;
+  onExitHistoricalReplay?: () => void;
+  swarmScopeId?: string | null;
+  swarmBoards?: SwarmBoardSummary[];
+  swarmParentSessionId?: string | null;
+  swarmProfileId?: string | null;
+  activeOrchProfile?: OrchestratorProfile | null;
+  delegations?: DelegationItem[];
+  swarmProjectId?: string | null;
+  swarmCwd?: string | null;
+  onSelectSwarmScope?: (scopeId: string) => void;
+  onOpenSwarmSubSession?: (subSessionId: string) => void;
 }
 
 function formatElapsed(startedAtMs: number, finishedAt?: string | null, nowMs = Date.now()): string {
@@ -83,7 +116,7 @@ function TaskStatusIcon({ status, size = 13 }: { status: string; size?: number }
   return <XCircle size={size} className="ade-bg-rail-ico" aria-hidden="true" />;
 }
 
-export const BackgroundTaskSplitPane: React.FC<BackgroundTaskSplitPaneProps> = ({
+export const BackgroundTaskSplitPane: React.FC<BackgroundTaskSplitPaneProps> = React.memo(({
   tasks,
   activeTaskId,
   layoutMode,
@@ -95,7 +128,35 @@ export const BackgroundTaskSplitPane: React.FC<BackgroundTaskSplitPaneProps> = (
   onTaskSnapshot,
   onToggleLayout,
   onClose,
+  activeConsoleTab,
+  onChangeConsoleTab,
+  showSwarmTabs = false,
+  isSwarmMode = false,
+  replayHistoricalBoard = false,
+  onOpenHistoricalReplay,
+  onExitHistoricalReplay,
+  swarmScopeId,
+  swarmBoards = [],
+  swarmParentSessionId,
+  swarmProfileId,
+  activeOrchProfile,
+  delegations = [],
+  swarmProjectId,
+  swarmCwd,
+  onSelectSwarmScope,
+  onOpenSwarmSubSession,
 }) => {
+  const showToast = useRunStore((s) => s.showToast);
+  const [internalConsoleTab, setInternalConsoleTab] = useState<SplitConsoleTab>("tasks");
+  const consoleTab: SplitConsoleTab = activeConsoleTab ?? internalConsoleTab;
+  const setConsoleTab = (next: SplitConsoleTab) => {
+    setInternalConsoleTab(next);
+    onChangeConsoleTab?.(next);
+  };
+  const [boardSnapshot, setBoardSnapshot] = useState<SwarmBoardSnapshot | null>(null);
+  const [swarmRefreshNonce, setSwarmRefreshNonce] = useState(0);
+  const [swarmToggleBusy, setSwarmToggleBusy] = useState(false);
+  const [swarmElapsedTick, setSwarmElapsedTick] = useState(0);
   const [railOpen, setRailOpen] = useState(true);
   const [cmdExpanded, setCmdExpanded] = useState(false);
   const [lines, setLines] = useState<string[]>([]);
@@ -328,38 +389,226 @@ export const BackgroundTaskSplitPane: React.FC<BackgroundTaskSplitPaneProps> = (
     [onRemoveTask]
   );
 
+  useEffect(() => {
+    setSwarmElapsedTick(0);
+    if (!boardSnapshot || boardSnapshot.closed || boardSnapshot.exists === false) return;
+    const id = window.setInterval(() => setSwarmElapsedTick((t) => t + 1), 1000);
+    return () => window.clearInterval(id);
+  }, [boardSnapshot?.scope_id, boardSnapshot?.elapsed_sec, boardSnapshot?.closed, boardSnapshot?.exists]);
+
+  const handleToggleBoardClosed = useCallback(async () => {
+    const sid = boardSnapshot?.scope_id || swarmScopeId;
+    if (!sid || swarmToggleBusy) return;
+    const nextAction = boardSnapshot?.closed ? "reopen_board" : "close_board";
+    setSwarmToggleBusy(true);
+    try {
+      const res = await api.controlSwarmBoard(sid, { action: nextAction });
+      if (res.board) setBoardSnapshot({ ...res.board, exists: true });
+      setSwarmRefreshNonce((n) => n + 1);
+      showToast(nextAction === "close_board" ? "已关闭蜂群留言板并收官" : "已重开蜂群留言板", "ok");
+    } catch (err: any) {
+      showToast(err?.message || "切换留言板状态失败", "error");
+    } finally {
+      setSwarmToggleBusy(false);
+    }
+  }, [boardSnapshot?.scope_id, boardSnapshot?.closed, swarmScopeId, swarmToggleBusy, showToast]);
+
   const activeElapsed = activeTask
     ? formatElapsed(activeTask.started_at_ms, activeTask.finished_at, nowMs)
     : "";
+
+  const displayTabs = showSwarmTabs || consoleTab !== "tasks";
+  const showSwarmDetailTabs = Boolean(isSwarmMode || replayHistoricalBoard);
+  const activeBoardSummary = useMemo(
+    () => swarmBoards.find((b) => b.scope_id === swarmScopeId) || swarmBoards[0] || null,
+    [swarmBoards, swarmScopeId]
+  );
+  const boardMsgCount =
+    boardSnapshot?.total_messages ??
+    boardSnapshot?.messages?.length ??
+    activeBoardSummary?.message_count ??
+    0;
+  const boardMemberCount =
+    boardSnapshot?.members?.length ?? activeBoardSummary?.member_count ?? 0;
+  const boardWakeupsUsed = boardSnapshot?.wakeups_used ?? activeBoardSummary?.wakeups_used ?? 0;
+  const boardWakeupsMax =
+    boardSnapshot?.policy?.max_wakeups_total ?? activeBoardSummary?.max_wakeups_total ?? 24;
+  const boardClosed = Boolean(boardSnapshot?.closed ?? activeBoardSummary?.closed);
+  const boardHasWorking = Boolean(
+    boardSnapshot?.members?.some((m) => m.state === "working" || m.state === "spawning")
+  );
+  const boardElapsedStr = boardSnapshot
+    ? formatDurationMMSS((boardSnapshot.elapsed_sec || 0) + (boardClosed ? 0 : swarmElapsedTick))
+    : "";
+  const hasActiveBoard = Boolean(
+    (boardSnapshot && boardSnapshot.exists !== false) || activeBoardSummary
+  );
 
   return (
     <section
       className={`ade-canvas-split ade-bg-split ${layoutMode}`}
       style={layoutMode === "split" ? style : undefined}
       data-testid="bg-task-split-pane"
-      aria-label="后台任务输出"
+      aria-label={displayTabs ? "分栏控制台" : "后台任务输出"}
     >
       <div className="ade-bg-split-bar">
         <div className="ade-bg-split-bar-left">
-          <span className="ade-bg-split-heading">后台任务输出</span>
-          {activeTask && (
-            <span className="ade-bg-split-sub mono">
-              {kindLabel(activeTask)} · {statusLabel(activeTask.status)}
-              {activeElapsed ? ` · ${activeElapsed}` : ""}
-            </span>
+          {displayTabs ? (
+            <div
+              className="ade-split-console-tabs"
+              role="tablist"
+              aria-label="分栏控制台视图"
+              data-testid="split-console-tablist"
+            >
+              <button
+                type="button"
+                role="tab"
+                aria-selected={consoleTab === "overview"}
+                data-testid="split-tab-overview"
+                className={`ade-split-console-tab ${consoleTab === "overview" ? "active" : ""}`}
+                onClick={() => setConsoleTab("overview")}
+              >
+                <span>总视图</span>
+              </button>
+              {showSwarmDetailTabs && (
+                <>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={consoleTab === "graph"}
+                    data-testid="split-tab-graph"
+                    className={`ade-split-console-tab ${consoleTab === "graph" ? "active" : ""}`}
+                    onClick={() => setConsoleTab("graph")}
+                  >
+                    <span>蜂巢图谱</span>
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={consoleTab === "board"}
+                    data-testid="split-tab-board"
+                    className={`ade-split-console-tab ${consoleTab === "board" ? "active" : ""}`}
+                    onClick={() => setConsoleTab("board")}
+                  >
+                    <span>留言板</span>
+                    {boardMsgCount > 0 && (
+                      <span className="ade-split-console-count mono">{boardMsgCount}</span>
+                    )}
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={consoleTab === "roster"}
+                    data-testid="split-tab-roster"
+                    className={`ade-split-console-tab ${consoleTab === "roster" ? "active" : ""}`}
+                    onClick={() => setConsoleTab("roster")}
+                  >
+                    <span>成员</span>
+                    {boardMemberCount > 0 && (
+                      <span className="ade-split-console-count mono">{boardMemberCount}</span>
+                    )}
+                  </button>
+                </>
+              )}
+              <button
+                type="button"
+                role="tab"
+                aria-selected={consoleTab === "tasks"}
+                data-testid="split-tab-tasks"
+                className={`ade-split-console-tab ${consoleTab === "tasks" ? "active" : ""}`}
+                onClick={() => setConsoleTab("tasks")}
+              >
+                <span>后台任务</span>
+                {tasks.length > 0 && (
+                  <span className="ade-split-console-count mono">{tasks.length}</span>
+                )}
+              </button>
+            </div>
+          ) : (
+            <>
+              <span className="ade-bg-split-heading">后台任务输出</span>
+              {activeTask && (
+                <span className="ade-bg-split-sub mono">
+                  {kindLabel(activeTask)} · {statusLabel(activeTask.status)}
+                  {activeElapsed ? ` · ${activeElapsed}` : ""}
+                </span>
+              )}
+            </>
           )}
         </div>
         <div className="ade-bg-split-actions">
-          <button
-            type="button"
-            className={`ade-icon-btn ${railOpen ? "active" : ""}`}
-            data-testid="bg-split-rail-toggle"
-            aria-pressed={railOpen}
-            title={railOpen ? "收起任务列表" : "展开任务列表"}
-            onClick={() => setRailOpen((v) => !v)}
-          >
-            <PanelRight size={13.5} />
-          </button>
+          {replayHistoricalBoard && !isSwarmMode && onExitHistoricalReplay && (
+            <button
+              type="button"
+              className="ade-split-exit-replay-btn"
+              data-testid="swarm-exit-replay-btn"
+              title="退出历史蜂群复盘，返回当前编排模式总视图"
+              onClick={onExitHistoricalReplay}
+            >
+              退出复盘
+            </button>
+          )}
+          {consoleTab !== "tasks" && hasActiveBoard && showSwarmDetailTabs && (
+            <div className="ade-split-swarm-meta" data-testid="swarm-board-telemetry">
+              <span
+                className="ade-split-swarm-live"
+                title={`${boardClosed ? "已关闭" : "Live"} · 唤醒 ${boardWakeupsUsed}/${boardWakeupsMax}${
+                  boardElapsedStr ? ` · ${boardElapsedStr}` : ""
+                }${boardSnapshot?.title ? ` · ${boardSnapshot.title}` : ""}`}
+              >
+                <span
+                  className={`ade-sb-dot ${
+                    boardClosed ? "is-muted" : boardHasWorking ? "is-working" : "is-ok"
+                  }`}
+                  aria-hidden="true"
+                />
+                <span className="ade-split-swarm-live-txt">{boardClosed ? "已关闭" : "Live"}</span>
+              </span>
+              <span className="ade-split-swarm-nums mono">
+                {boardWakeupsUsed}/{boardWakeupsMax}
+                {boardElapsedStr ? ` · ${boardElapsedStr}` : ""}
+              </span>
+              <button
+                type="button"
+                className="ade-icon-btn"
+                data-testid="swarm-board-refresh-btn"
+                title="刷新蜂群留言板"
+                aria-label="刷新蜂群留言板"
+                onClick={() => setSwarmRefreshNonce((n) => n + 1)}
+              >
+                <RefreshCw size={12.5} />
+              </button>
+              <button
+                type="button"
+                className="ade-icon-btn"
+                data-testid="swarm-board-toggle-close-btn"
+                disabled={swarmToggleBusy}
+                title={boardClosed ? "重开蜂群留言板" : "关闭蜂群留言板并收官"}
+                aria-label={boardClosed ? "重开蜂群留言板" : "关闭蜂群留言板"}
+                onClick={() => void handleToggleBoardClosed()}
+              >
+                {swarmToggleBusy ? (
+                  <Loader2 size={12.5} className="spin" />
+                ) : boardClosed ? (
+                  <Unlock size={12.5} />
+                ) : (
+                  <Lock size={12.5} />
+                )}
+              </button>
+            </div>
+          )}
+          {consoleTab === "tasks" && (
+            <button
+              type="button"
+              className={`ade-icon-btn ${railOpen ? "active" : ""}`}
+              data-testid="bg-split-rail-toggle"
+              aria-pressed={railOpen}
+              title={railOpen ? "收起任务列表" : "展开任务列表"}
+              onClick={() => setRailOpen((v) => !v)}
+            >
+              <PanelRight size={13.5} />
+            </button>
+          )}
           <button
             type="button"
             className="ade-icon-btn"
@@ -373,7 +622,7 @@ export const BackgroundTaskSplitPane: React.FC<BackgroundTaskSplitPaneProps> = (
             type="button"
             className="ade-icon-btn"
             data-testid="bg-split-close-btn"
-            title="关闭后台任务面板"
+            title="关闭控制台面板"
             onClick={onClose}
           >
             <X size={14} />
@@ -381,7 +630,30 @@ export const BackgroundTaskSplitPane: React.FC<BackgroundTaskSplitPaneProps> = (
         </div>
       </div>
 
-      <div className="ade-bg-split-body">
+      {consoleTab !== "tasks" ? (
+        <SwarmBoardPane
+          scopeId={swarmScopeId}
+          activeView={consoleTab}
+          onChangeView={(next) => setConsoleTab(next)}
+          refreshNonce={swarmRefreshNonce}
+          parentSessionId={swarmParentSessionId}
+          profileId={swarmProfileId}
+          activeProfile={activeOrchProfile}
+          isSwarmMode={isSwarmMode}
+          replayHistoricalBoard={replayHistoricalBoard}
+          onOpenHistoricalReplay={onOpenHistoricalReplay}
+          onExitHistoricalReplay={onExitHistoricalReplay}
+          delegations={delegations}
+          bgTasks={tasks}
+          projectId={swarmProjectId}
+          cwd={swarmCwd}
+          boards={swarmBoards}
+          onScopeChange={onSelectSwarmScope}
+          onSnapshotChange={setBoardSnapshot}
+          onOpenSubSession={onOpenSwarmSubSession}
+        />
+      ) : (
+      <div className="ade-bg-split-body" role="tabpanel" aria-label="后台任务列表与输出">
         <div className="ade-bg-split-main">
           {!activeTask ? (
             <div className="ade-bg-split-empty">暂无后台任务记录</div>
@@ -789,6 +1061,7 @@ export const BackgroundTaskSplitPane: React.FC<BackgroundTaskSplitPaneProps> = (
           </aside>
         )}
       </div>
+      )}
     </section>
   );
-};
+});

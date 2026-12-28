@@ -40,8 +40,21 @@ pub async fn start_on_listener(
             (tx, sup)
         }
     };
+    let browser_rw_token = format!(
+        "{}{}",
+        orlo_core::embedded_browser::BROWSER_RW_TOKEN_PREFIX,
+        uuid::Uuid::new_v4().simple()
+    );
+    let browser_ro_token = format!(
+        "{}{}",
+        orlo_core::embedded_browser::BROWSER_RO_TOKEN_PREFIX,
+        uuid::Uuid::new_v4().simple()
+    );
     supervisor
         .set_api_endpoint(format!("http://{}", local_addr), token.clone())
+        .await;
+    supervisor
+        .set_browser_tokens(browser_rw_token.clone(), browser_ro_token.clone())
         .await;
     let started_at_unix = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -96,6 +109,8 @@ pub async fn start_on_listener(
         data_dir: config.data_dir.clone(),
         web_dist_dir,
         access_token: token.clone(),
+        browser_rw_token: browser_rw_token.clone(),
+        browser_ro_token: browser_ro_token.clone(),
         local_port: local_addr.port(),
         upstream: config.upstream,
         http_client: reqwest::Client::builder()
@@ -126,6 +141,7 @@ pub async fn start_on_listener(
             !cfg!(test),
         )),
         cli_probe_cache: Arc::new(StdMutex::new(None)),
+        embedded_browser: config.embedded_browser,
     };
 
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
@@ -329,6 +345,8 @@ pub async fn start_on_listener(
     Ok(ServerHandle {
         local_addr,
         token,
+        browser_rw_token,
+        browser_ro_token,
         shutdown_tx,
         task,
     })

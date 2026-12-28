@@ -28,7 +28,10 @@ use orlo_core::memory::{
     self, AgentExtractRequest, MemoryCreateInput, MemorySearchInput, MemoryUpdateInput,
 };
 #[allow(unused_imports)]
-use orlo_core::orchestrator::{DelegateRequest, OrchestratorError, OrchestratorManager};
+use orlo_core::orchestrator::{
+    BoardControlRequest, BoardPostRequest, BoardSpawnRequest, DelegateRequest, OrchestratorError,
+    OrchestratorManager,
+};
 #[allow(unused_imports)]
 use orlo_core::paths::get_web_dist_dir;
 #[allow(unused_imports)]
@@ -437,4 +440,94 @@ pub(crate) async fn api_control_swarm(
         "scope": body.scope,
     }));
     Json(res).into_response()
+}
+
+// ============================================================================
+// Heterogeneous Swarm Board Routes (`/api/swarm/boards/*`)
+// ============================================================================
+
+#[derive(Deserialize, Default)]
+pub(crate) struct SwarmBoardListQuery {
+    #[serde(default)]
+    parent_session_id: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+pub(crate) struct SwarmBoardReadQuery {
+    #[serde(default)]
+    since_seq: u64,
+    #[serde(default)]
+    limit: Option<usize>,
+    #[serde(default)]
+    reader: Option<String>,
+}
+
+pub(crate) async fn api_list_swarm_boards(
+    State(state): State<AppState>,
+    Query(q): Query<SwarmBoardListQuery>,
+) -> Response {
+    let boards = state
+        .orchestrator
+        .list_swarm_boards(q.parent_session_id.as_deref());
+    Json(json!({ "ok": true, "boards": boards })).into_response()
+}
+
+pub(crate) async fn api_spawn_swarm_board(
+    State(state): State<AppState>,
+    Json(req): Json<BoardSpawnRequest>,
+) -> Response {
+    match state.orchestrator.spawn_swarm_board(req).await {
+        Ok(val) => Json(val).into_response(),
+        Err(e) => {
+            let status = StatusCode::from_u16(e.status_code).unwrap_or(StatusCode::BAD_REQUEST);
+            structured_error(status, e.code, e.message)
+        }
+    }
+}
+
+pub(crate) async fn api_get_swarm_board(
+    State(state): State<AppState>,
+    AxumPath(scope_id): AxumPath<String>,
+    Query(q): Query<SwarmBoardReadQuery>,
+) -> Response {
+    let val = state.orchestrator.read_swarm_board(
+        &scope_id,
+        q.since_seq,
+        q.limit.unwrap_or(200),
+        q.reader.as_deref(),
+    );
+    Json(val).into_response()
+}
+
+pub(crate) async fn api_post_swarm_board(
+    State(state): State<AppState>,
+    AxumPath(scope_id): AxumPath<String>,
+    Json(mut body): Json<BoardPostRequest>,
+) -> Response {
+    body.scope_id = scope_id;
+    match state.orchestrator.post_swarm_board(body).await {
+        Ok(val) => Json(val).into_response(),
+        Err(e) => {
+            let status = StatusCode::from_u16(e.status_code).unwrap_or(StatusCode::BAD_REQUEST);
+            structured_error(status, e.code, e.message)
+        }
+    }
+}
+
+pub(crate) async fn api_control_swarm_board(
+    State(state): State<AppState>,
+    AxumPath(scope_id): AxumPath<String>,
+    Json(body): Json<BoardControlRequest>,
+) -> Response {
+    match state
+        .orchestrator
+        .control_swarm_board(&scope_id, body.target_member.as_deref(), &body.action)
+        .await
+    {
+        Ok(val) => Json(val).into_response(),
+        Err(e) => {
+            let status = StatusCode::from_u16(e.status_code).unwrap_or(StatusCode::BAD_REQUEST);
+            structured_error(status, e.code, e.message)
+        }
+    }
 }

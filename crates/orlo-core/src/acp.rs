@@ -1968,6 +1968,32 @@ impl AcpClient {
         on_request: Option<RequestHandler>,
         on_exit: Option<ExitHandler>,
     ) -> Result<Arc<Self>, AcpError> {
+        Self::start_for_provider_with_env(
+            spec,
+            data_dir,
+            cwd,
+            supervision_mode,
+            None,
+            on_notification,
+            on_request,
+            on_exit,
+        )
+    }
+
+    /// Starts an ACP/CLI provider while merging optional per-host runtime environment variables
+    /// (e.g. `ORLO_API_URL`, `ORLO_API_TOKEN`, `ORLO_BROWSER_TOKEN`, `ORLO_ROOT`, and
+    /// `WF_EXTRA_PATH_DIR` prepended to `PATH` so agents can invoke `orlo browser ...` directly).
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_for_provider_with_env(
+        spec: &ResolvedAcpProvider,
+        data_dir: &Path,
+        cwd: &Path,
+        supervision_mode: &str,
+        extra_env: Option<&HashMap<String, String>>,
+        on_notification: Option<NotificationHandler>,
+        on_request: Option<RequestHandler>,
+        on_exit: Option<ExitHandler>,
+    ) -> Result<Arc<Self>, AcpError> {
         if spec.is_builtin_mock {
             return Ok(Self::start_in_process_mock(on_notification, on_request, on_exit));
         }
@@ -1983,8 +2009,16 @@ impl AcpClient {
                     None,
                 ));
             }
+            let mut merged_spec = spec.clone();
+            if let Some(extras) = extra_env {
+                for (k, v) in extras {
+                    if k != "WF_EXTRA_PATH_DIR" && !k.trim().is_empty() {
+                        merged_spec.env.insert(k.clone(), v.clone());
+                    }
+                }
+            }
             return Ok(Self::start_cli_bridge(
-                spec.clone(),
+                merged_spec,
                 data_dir.to_path_buf(),
                 cwd.to_path_buf(),
                 on_notification,
@@ -2034,6 +2068,30 @@ impl AcpClient {
         if !search_dirs.is_empty() && !eff_env.contains_key("PATH") && !eff_env.contains_key("Path") {
             if let Ok(joined) = std::env::join_paths(&search_dirs) {
                 eff_env.insert("PATH".to_string(), joined.to_string_lossy().to_string());
+            }
+        }
+        if let Some(extras) = extra_env {
+            let mut extra_path_dir: Option<PathBuf> = None;
+            for (k, v) in extras {
+                if k == "WF_EXTRA_PATH_DIR" {
+                    let p = PathBuf::from(v);
+                    if p.is_dir() {
+                        extra_path_dir = Some(p);
+                    }
+                } else if !k.trim().is_empty() {
+                    eff_env.insert(k.clone(), v.clone());
+                }
+            }
+            if let Some(dir) = extra_path_dir {
+                let mut parts: Vec<PathBuf> = vec![dir];
+                if let Some(cur) = eff_env.get("PATH").or_else(|| eff_env.get("Path")) {
+                    parts.extend(std::env::split_paths(cur));
+                } else if let Some(cur) = std::env::var_os("PATH") {
+                    parts.extend(std::env::split_paths(&cur));
+                }
+                if let Ok(joined) = std::env::join_paths(&parts) {
+                    eff_env.insert("PATH".to_string(), joined.to_string_lossy().to_string());
+                }
             }
         }
         Self::start_subprocess(&argv, cwd, &eff_env, on_notification, on_request, on_exit)

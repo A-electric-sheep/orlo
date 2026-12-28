@@ -7793,3 +7793,46 @@ html[data-perf-mode="lite"] .ade-home-stage-enter {
   }
 }
 
+/* Unified right-side utility icon buttons (plugin split pane & swarm board toggle) */
+.ade-header-right .btn.ade-header-icon-btn {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border-radius: var(--radius-control, 8px);
+  color: var(--text-muted);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.ade-header-right .btn.ade-header-icon-btn:hover:not(:disabled) {
+  color: var(--text);
+}
+
+.ade-header-right .btn.ade-header-icon-btn svg {
+  flex-shrink: 0;
+}
+
+/* Quiet hairline notice for completed empty non-cancelled turns (orlo#12) */
+.ade-empty-reply-notice {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 6px;
+  padding: 6px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--bg-panel);
+  color: var(--text-muted);
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.ade-empty-reply-notice-text {
+  min-width: 0;
+}
+

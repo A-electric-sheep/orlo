@@ -108,6 +108,50 @@
         }
       },
       "system_instruction": "Multi-role routing is active: call `orlo_acp_catalog()` to inspect role bindings and coordinate via `orlo_acp_delegate` / `orlo_acp_fanout`."
+    },
+    {
+      "auto_review_on_diff": false,
+      "board_policy": {
+        "allow_peer_mentions": true,
+        "auto_worktree_for_writers": true,
+        "max_members": 6,
+        "max_ping_pong_pair": 3,
+        "max_wakeups_per_member": 6,
+        "max_wakeups_total": 24,
+        "wall_clock_sec": 600
+      },
+      "description": "Heterogeneous multi-ACP Swarm Board: coordinator spawns backend/frontend writers in isolated worktrees plus a read-only verifier; members sleep at zero token cost and wake on @mention.",
+      "id": "heterogeneous_swarm_agy_dsh",
+      "lead": {
+        "provider_id": "agy-acp",
+        "supervision_mode": "dev"
+      },
+      "mode": "swarm_board",
+      "name": "异构蜂群（留言板协作 + 独立验证）",
+      "roles": {
+        "backend": {
+          "effort": "high",
+          "label": "后端施工",
+          "model": "",
+          "provider_id": "dsh-acp",
+          "supervision_mode": "dev"
+        },
+        "frontend": {
+          "effort": "high",
+          "label": "前端施工",
+          "model": "",
+          "provider_id": "dsh-acp",
+          "supervision_mode": "dev"
+        },
+        "verifier": {
+          "effort": "high",
+          "label": "独立验证",
+          "model": "",
+          "provider_id": "agy-acp",
+          "supervision_mode": "triage"
+        }
+      },
+      "system_instruction": "Heterogeneous Swarm Board mode is active: use `orlo_board_spawn` to launch specialists in isolated worktrees with an initial brief, coordinate via `orlo_board_post` (`@member` mentions), and inspect progress with `orlo_board_read`."
     }
   ]
 }

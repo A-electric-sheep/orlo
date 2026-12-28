@@ -2,18 +2,29 @@ import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   Activity,
   Blocks,
+  Bot,
   ChevronDown,
   ChevronRight,
   CircleDot,
+  Compass,
   Cpu,
+  Database,
   ExternalLink,
+  FolderKanban,
+  GitBranch,
   Globe,
+  Layers,
   Maximize2,
+  Monitor,
+  PanelRight,
   Pin,
   PinOff,
   Play,
   RefreshCw,
   Send,
+  Sparkles,
+  SquareTerminal,
+  Wrench,
   X,
   ZoomIn,
   ZoomOut,
@@ -21,6 +32,7 @@ import {
 import { api, appendAuthToken, getAuthToken, resolveApiUrl } from "../api/client";
 import { isLocalHttpUrl, usePluginUiStore } from "../stores/pluginUiStore";
 import type { PluginInfo } from "../types";
+import { DshPluginHost } from "./DshPluginHost";
 import { SelectPopover } from "./SelectPopover";
 import { VisioNativeView } from "./VisioNativeView";
 
@@ -126,11 +138,53 @@ export const SerialGlyph: React.FC<{ size?: number; className?: string }> = ({
   </svg>
 );
 
-export const PluginGlyph: React.FC<{ pluginId?: string; size?: number; className?: string }> = ({
-  pluginId,
+export function renderPluginIcon(
+  iconName?: string | null,
+  pluginId?: string | null,
   size = 14,
-  className = "",
-}) => {
+  className = ""
+): React.ReactNode {
+  switch ((iconName || "").trim().toLowerCase()) {
+    case "globe":
+      return <Globe size={size} className={className} />;
+    case "compass":
+      return <Compass size={size} className={className} />;
+    case "terminal":
+    case "square-terminal":
+      return <SquareTerminal size={size} className={className} />;
+    case "cpu":
+      return <Cpu size={size} className={className} />;
+    case "folder-kanban":
+    case "kanban":
+      return <FolderKanban size={size} className={className} />;
+    case "blocks":
+      return <Blocks size={size} className={className} />;
+    case "layers":
+      return <Layers size={size} className={className} />;
+    case "monitor":
+      return <Monitor size={size} className={className} />;
+    case "sparkles":
+      return <Sparkles size={size} className={className} />;
+    case "bot":
+      return <Bot size={size} className={className} />;
+    case "database":
+      return <Database size={size} className={className} />;
+    case "wrench":
+      return <Wrench size={size} className={className} />;
+    case "panel-right":
+      return <PanelRight size={size} className={className} />;
+    case "git-branch":
+      return <GitBranch size={size} className={className} />;
+    case "activity":
+      return <Activity size={size} className={className} />;
+    case "serial":
+      return <SerialGlyph size={size} className={className} />;
+    case "visio":
+      return <VisioGlyph size={size} className={className} />;
+    default:
+      break;
+  }
+
   const low = (pluginId || "").toLowerCase();
   if (low.includes("serial") || low.includes("uart")) {
     return <SerialGlyph size={size} className={className} />;
@@ -148,6 +202,18 @@ export const PluginGlyph: React.FC<{ pluginId?: string; size?: number; className
     return <Globe size={size} className={className} />;
   }
   return <Blocks size={size} className={className} />;
+}
+
+export const PluginGlyph: React.FC<{
+  iconName?: string | null;
+  pluginId?: string;
+  plugin?: PluginInfo | null;
+  size?: number;
+  className?: string;
+}> = ({ iconName, pluginId, plugin, size = 14, className = "" }) => {
+  const resolvedIcon = iconName || plugin?.ui?.header_icon || plugin?.ui?.nav_icon;
+  const resolvedId = pluginId || plugin?.tool_id || plugin?.id;
+  return <>{renderPluginIcon(resolvedIcon, resolvedId, size, className)}</>;
 };
 
 interface SerialPortEntry {
@@ -868,8 +934,11 @@ export const PluginWidgetCard: React.FC<PluginWidgetCardProps> = ({
 }) => {
   const pluginId = plugin.tool_id || plugin.id || "";
   const isNative = hasNativePluginRenderer(plugin);
+  const hasClientBundle = Boolean(plugin.has_client_bundle && pluginId);
   const [collapsed, setCollapsed] = useState(defaultCollapsed);
-  const [renderMode, setRenderMode] = useState<"native" | "web">(isNative ? "native" : "web");
+  const [renderMode, setRenderMode] = useState<"native" | "web">(
+    isNative || hasClientBundle ? "native" : "web"
+  );
   const [iframeRefreshKey, setIframeRefreshKey] = useState(0);
 
   return (
@@ -886,11 +955,11 @@ export const PluginWidgetCard: React.FC<PluginWidgetCardProps> = ({
           </button>
         )}
         <span className="ade-plugin-widget-glyph">
-          <PluginGlyph pluginId={pluginId} size={13.5} />
+          <PluginGlyph plugin={plugin} pluginId={pluginId} size={13.5} />
         </span>
         <span className="ade-plugin-widget-title">{plugin.label || pluginId}</span>
         <span style={{ flex: 1 }} />
-        {isNative && plugin.web_url && renderMode === "web" && !collapsed && (
+        {(isNative || hasClientBundle) && plugin.web_url && renderMode === "web" && !collapsed && (
           <button
             type="button"
             className="ade-serial-link-btn"
@@ -898,6 +967,16 @@ export const PluginWidgetCard: React.FC<PluginWidgetCardProps> = ({
             onClick={() => setRenderMode("native")}
           >
             切原生
+          </button>
+        )}
+        {hasClientBundle && !isNative && plugin.web_url && renderMode === "native" && !collapsed && (
+          <button
+            type="button"
+            className="ade-serial-link-btn"
+            style={{ marginRight: 4 }}
+            onClick={() => setRenderMode("web")}
+          >
+            切网页
           </button>
         )}
         {mode === "inline" && onTogglePin && (
@@ -962,6 +1041,14 @@ export const PluginWidgetCard: React.FC<PluginWidgetCardProps> = ({
               }
               onShowToast={onShowToast}
             />
+          ) : renderMode === "native" && hasClientBundle ? (
+            <div className={`ade-plugin-dsh-slot is-${mode}`}>
+              <DshPluginHost
+                key={iframeRefreshKey}
+                pluginId={pluginId}
+                routePrefix={pluginId}
+              />
+            </div>
           ) : plugin.web_url ? (
             <IframeMiniView
               url={resolvePluginIframeUrl(plugin, plugin.web_url)}

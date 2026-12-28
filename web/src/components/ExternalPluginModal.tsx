@@ -67,6 +67,8 @@ export const ExternalPluginModal: React.FC<ExternalPluginModalProps> = ({
   const [clientScript, setClientScript] = useState("");
   const [enabled, setEnabled] = useState(true);
   const [dockEnabled, setDockEnabled] = useState(true);
+  const [headerEnabled, setHeaderEnabled] = useState(false);
+  const [splitPaneEnabled, setSplitPaneEnabled] = useState(false);
   const [bubbleEnabled, setBubbleEnabled] = useState(false);
   const [workbenchEnabled, setWorkbenchEnabled] = useState(false);
   const [navLabel, setNavLabel] = useState("");
@@ -88,6 +90,16 @@ export const ExternalPluginModal: React.FC<ExternalPluginModalProps> = ({
       setClientScript(editing.client_script || "");
       setEnabled(Boolean(editing.enabled));
       setDockEnabled(Boolean(editing.ui?.dock_enabled));
+      setHeaderEnabled(
+        typeof editing.ui?.header_enabled === "boolean"
+          ? editing.ui.header_enabled
+          : Boolean(editing.ui?.surface?.includes("header"))
+      );
+      setSplitPaneEnabled(
+        typeof editing.ui?.split_pane_enabled === "boolean"
+          ? editing.ui.split_pane_enabled
+          : Boolean(editing.ui?.surface?.includes("split_pane"))
+      );
       setBubbleEnabled(Boolean(editing.ui?.bubble_enabled));
       setWorkbenchEnabled(
         typeof editing.ui?.workbench_enabled === "boolean"
@@ -116,6 +128,8 @@ export const ExternalPluginModal: React.FC<ExternalPluginModalProps> = ({
       setClientScript("");
       setEnabled(true);
       setDockEnabled(true);
+      setHeaderEnabled(false);
+      setSplitPaneEnabled(false);
       setBubbleEnabled(false);
       setWorkbenchEnabled(false);
       setNavLabel("");
@@ -186,10 +200,13 @@ export const ExternalPluginModal: React.FC<ExternalPluginModalProps> = ({
         editing?.ui?.surface && editing.ui.surface.length > 0
           ? [...editing.ui.surface]
           : ["dock", "floating", "inline"];
-      const filteredSurface = baseSurface.filter((s) => s !== "workbench");
-      const nextSurface: PluginSurfaceKind[] = workbenchEnabled
-        ? [...filteredSurface, "workbench"]
-        : filteredSurface;
+      const filteredSurface = baseSurface.filter(
+        (s) => s !== "workbench" && s !== "header" && s !== "split_pane"
+      );
+      const nextSurface: PluginSurfaceKind[] = [...filteredSurface];
+      if (headerEnabled) nextSurface.push("header");
+      if (splitPaneEnabled) nextSurface.push("split_pane");
+      if (workbenchEnabled) nextSurface.push("workbench");
       const trimmedNavLabel = navLabel.trim();
       const uiCfg: PluginUiConfig | null = wantsUi
         ? {
@@ -199,6 +216,8 @@ export const ExternalPluginModal: React.FC<ExternalPluginModalProps> = ({
               editing?.ui?.renderer ||
               (tier === "client" ? "client_js" : "iframe"),
             dock_enabled: dockEnabled,
+            header_enabled: headerEnabled,
+            split_pane_enabled: splitPaneEnabled,
             bubble_enabled: bubbleEnabled,
             workbench_enabled: workbenchEnabled,
             ...(workbenchEnabled
@@ -546,6 +565,24 @@ export const ExternalPluginModal: React.FC<ExternalPluginModalProps> = ({
                     <label style={{ display: "inline-flex", alignItems: "center", gap: 7, fontSize: 12.5, cursor: "pointer" }}>
                       <input type="checkbox" checked={dockEnabled} onChange={(e) => setDockEnabled(e.target.checked)} />
                       <span>显示在对话底栏</span>
+                    </label>
+                    <label style={{ display: "inline-flex", alignItems: "center", gap: 7, fontSize: 12.5, cursor: "pointer" }}>
+                      <input
+                        type="checkbox"
+                        data-testid="plugin-form-header-toggle"
+                        checked={headerEnabled}
+                        onChange={(e) => setHeaderEnabled(e.target.checked)}
+                      />
+                      <span>显示在对话顶栏</span>
+                    </label>
+                    <label style={{ display: "inline-flex", alignItems: "center", gap: 7, fontSize: 12.5, cursor: "pointer" }}>
+                      <input
+                        type="checkbox"
+                        data-testid="plugin-form-split-pane-toggle"
+                        checked={splitPaneEnabled}
+                        onChange={(e) => setSplitPaneEnabled(e.target.checked)}
+                      />
+                      <span>支持右侧分栏打开</span>
                     </label>
                     <label style={{ display: "inline-flex", alignItems: "center", gap: 7, fontSize: 12.5, cursor: "pointer" }}>
                       <input type="checkbox" checked={bubbleEnabled} onChange={(e) => setBubbleEnabled(e.target.checked)} />

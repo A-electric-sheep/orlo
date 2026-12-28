@@ -48,6 +48,61 @@
         "default_height": 720
       },
       "mcp": null
+    },
+    "ego-browser": {
+      "enabled": false,
+      "label": "协同浏览器（内置 / Ego lite）",
+      "description": "Dual-engine collaborative browser: built-in desktop WebView2 browser (multi-tab, isolated login spaces, element picker, console capture, orlo_browser_* AI automation) with optional Ego lite native window docking.",
+      "web_url": null,
+      "bridge_script": null,
+      "client_script": "plugins/ego-browser/client.js",
+      "ui": {
+        "surface": ["header", "split_pane", "dock", "floating", "inline"],
+        "renderer": "client_js",
+        "dock_enabled": true,
+        "dock_label": "浏览器",
+        "dock_action": "split_pane",
+        "header_enabled": true,
+        "header_icon": "globe",
+        "header_label": "协同浏览器",
+        "header_order": 10,
+        "header_action": "split_pane",
+        "split_pane_enabled": true,
+        "split_pane_title": "浏览器",
+        "split_pane_default_width": 560,
+        "bubble_enabled": false,
+        "nav_icon": "globe",
+        "tool_prefixes": [
+          "space_open",
+          "code_run",
+          "code_poll",
+          "code_kill",
+          "device_list",
+          "device_rename",
+          "device_skill",
+          "file_upload",
+          "file_download",
+          "ego_",
+          "orlo_browser_"
+        ],
+        "default_width": 920,
+        "default_height": 640
+      },
+      "embedded_webview": {
+        "enabled": true
+      },
+      "native_dock": {
+        "exe_names": ["ego.exe"],
+        "window_classes": ["Chrome_WidgetWin_1"],
+        "env_exe_vars": ["EGO_BROWSER_EXE"],
+        "env_cli_vars": ["EGO_BROWSER_BIN"],
+        "search_subpaths": ["Citro Labs/ego lite/Application/ego.exe"],
+        "cli_subpaths": ["Citro Labs/ego lite/Application/Current/ego-browser.exe"],
+        "cli_versioned_parent": "Citro Labs/ego lite/Application",
+        "cli_exe_name": "ego-browser.exe",
+        "launch_args": []
+      },
+      "mcp": null
     }
   }
 }

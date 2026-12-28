@@ -673,6 +673,117 @@ async fn permission_policy_matrix_and_anti_storm_circuit_breaker() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+#[tokio::test]
+async fn triage_readonly_hard_guard_caps_policy_and_blocks_mutating_tools() {
+    // Pure helper checks
+    assert_eq!(cap_permission_for_supervision_mode("triage", "auto_all"), "auto_safe_all");
+    assert_eq!(cap_permission_for_supervision_mode("triage", "auto_workspace_edit"), "auto_safe_all");
+    assert_eq!(cap_permission_for_supervision_mode("triage", "auto_wf_read"), "auto_wf_read");
+    assert_eq!(cap_permission_for_supervision_mode("triage", "ask_all"), "ask_all");
+    assert_eq!(cap_permission_for_supervision_mode("dev", "auto_all"), "auto_all");
+
+    assert!(is_triage_readonly_tool_allowed("read_file Cargo.toml", "read", false));
+    assert!(is_triage_readonly_tool_allowed(
+        "mcp_agy-fast_fast_batch_search",
+        &infer_effective_tool_kind("other", "mcp_agy-fast_fast_batch_search"),
+        false
+    ));
+    assert!(is_triage_readonly_tool_allowed("orlo_query_knowledge", "other", true));
+    assert!(is_triage_readonly_tool_allowed("orlo_propose_evolution", "other", false));
+    assert!(!is_triage_readonly_tool_allowed("edit main.c", "edit", false));
+    assert!(!is_triage_readonly_tool_allowed("run exec_cmd", "execute", false));
+    assert!(!is_triage_readonly_tool_allowed("orlo_batch_edit", "read", false));
+    assert!(!is_triage_readonly_tool_allowed("orlo_run_checks", "other", false));
+    assert!(!is_triage_readonly_tool_allowed("unknown_custom_mutator", "other", false));
+
+    let dir = make_test_repo();
+    let (tx, _rx) = broadcast::channel(64);
+    let mgr = SupervisorManager::new(dir.clone(), tx);
+
+    // 1. Creating a `triage` session with `auto_all` MUST cap permission_policy to `auto_safe_all`
+    let created = mgr
+        .create_thread_session(CreateThreadOpts {
+            provider_id: Some("mock-acp".to_string()),
+            title: Some("Triage Hard Guard Test".to_string()),
+            project_id: Some("self".to_string()),
+            supervision_mode: Some("triage".to_string()),
+            permission_policy: Some("auto_all".to_string()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(created["session"]["supervision_mode"], "triage");
+    assert_eq!(created["session"]["permission_policy"], "auto_safe_all");
+    let sid = created["session"]["session_id"].as_str().unwrap().to_string();
+
+    // 2. Attempting to escalate a `triage` session to `auto_all` / `auto_workspace_edit` MUST fail
+    assert_eq!(
+        mgr.update_permission_policy(&sid, "auto_all").await.unwrap_err().status_code,
+        400
+    );
+    assert_eq!(
+        mgr.update_permission_policy(&sid, "auto_workspace_edit").await.unwrap_err().status_code,
+        400
+    );
+    // Narrowing to `auto_wf_read` and back to `auto_safe_all` MUST still work
+    let narrowed = mgr.update_permission_policy(&sid, "auto_wf_read").await.unwrap();
+    assert_eq!(narrowed["permission_policy"], "auto_wf_read");
+    let restored = mgr.update_permission_policy(&sid, "auto_safe_all").await.unwrap();
+    assert_eq!(restored["permission_policy"], "auto_safe_all");
+
+    // 3. Read-only tool (`other_read` -> read_file Cargo.toml) MUST still succeed cleanly
+    mgr.send_prompt(&sid, "run other_read", None, false).await.unwrap();
+    wait_until(4000, || async {
+        let d = mgr.get_session_detail(&sid).await.unwrap();
+        d["session"]["status"] == "READY"
+            && d["events"].as_array().unwrap().iter().any(|e| {
+                e["kind"] == "permission_decision"
+                    && e["payload"]["tool_title"] == "read_file Cargo.toml"
+                    && e["payload"]["actor"] == "policy_auto_safe_all"
+            })
+    })
+    .await;
+
+    // 4. Write/edit tool (`edit main.c`) MUST be hard-rejected immediately by `triage_readonly_guard`
+    //    (never approved, never stalled in WAITING_PERMISSION)
+    mgr.send_prompt(&sid, "please edit main.c", None, false).await.unwrap();
+    wait_until(4000, || async {
+        let d = mgr.get_session_detail(&sid).await.unwrap();
+        d["session"]["status"] == "READY"
+            && d["events"].as_array().unwrap().iter().any(|e| {
+                e["kind"] == "permission_decision"
+                    && e["payload"]["tool_title"] == "edit main.c"
+                    && e["payload"]["actor"] == "triage_readonly_guard"
+                    && e["payload"]["auto_approved"] == false
+            })
+    })
+    .await;
+
+    // 5. Command execution tool (`exec_cmd`) MUST also be hard-rejected immediately by `triage_readonly_guard`
+    mgr.send_prompt(&sid, "run exec_cmd", None, false).await.unwrap();
+    wait_until(4000, || async {
+        let d = mgr.get_session_detail(&sid).await.unwrap();
+        d["session"]["status"] == "READY"
+            && d["events"].as_array().unwrap().iter().any(|e| {
+                e["kind"] == "permission_decision"
+                    && e["payload"]["tool_kind"] == "execute"
+                    && e["payload"]["actor"] == "triage_readonly_guard"
+                    && e["payload"]["auto_approved"] == false
+            })
+    })
+    .await;
+
+    // 6. Offline escalation on closed triage session MUST also be rejected
+    mgr.close_session(&sid).await.unwrap();
+    assert_eq!(
+        mgr.update_permission_policy(&sid, "auto_all").await.unwrap_err().status_code,
+        400
+    );
+
+    mgr.shutdown_all_blocking();
+    let _ = fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn workspace_snapshot_skips_private_dirs_and_respects_budget() {
     let dir = make_test_repo();
@@ -1805,12 +1916,20 @@ fn permission_purpose_extracts_git_diff_summary_and_agent_rationale() {
 #[test]
 fn sanitize_generated_title_handles_quotes_prefixes_and_rejects_noise() {
     assert_eq!(
+        sanitize_generated_title("W6729 电流测试"),
+        Some("W6729 电流测试".to_string())
+    );
+    assert_eq!(
         sanitize_generated_title("<think>reasoning</think>\n标题：「给工具面板添加打开文件夹入口」。"),
-        Some("给工具面板添加打开文件夹入口".to_string())
+        Some("给工具面板添加打开文件…".to_string())
     );
     assert_eq!(
         sanitize_generated_title("Title: \"Fix ACP session resume fallback\"."),
-        Some("Fix ACP session resume fall…".to_string())
+        Some("Fix ACP session resume".to_string())
+    );
+    assert_eq!(
+        sanitize_generated_title("Configure workflow web launcher and security guardrails"),
+        Some("Configure workflow web".to_string())
     );
     assert_eq!(sanitize_generated_title("{\"title\":\"bad\"}"), None);
     assert_eq!(sanitize_generated_title("抱歉，无法生成标题"), None);
@@ -1857,13 +1976,13 @@ async fn auto_title_and_permission_purpose_work_end_to_end() {
 
     wait_until(4000, || async {
         let d = mgr.get_session_detail(&sid).await.unwrap();
-        d["session"]["title"].as_str() == Some("给工具面板添加打开文件夹入口")
+        d["session"]["title"].as_str() == Some("给工具面板添加打开文件…")
     })
     .await;
     let det = mgr.get_session_detail(&sid).await.unwrap();
     assert_eq!(
         det["session"]["title"].as_str(),
-        Some("给工具面板添加打开文件夹入口")
+        Some("给工具面板添加打开文件…")
     );
 
     // 2. Trigger permission request (`exec_cmd`) and assert purpose/category/target_preview are populated
@@ -1912,7 +2031,7 @@ async fn auto_title_and_permission_purpose_work_end_to_end() {
     let regen = mgr.generate_session_title(&sid).await.unwrap();
     assert_eq!(
         regen["title"].as_str(),
-        Some("给工具面板添加打开文件夹入口")
+        Some("给工具面板添加打开文件…")
     );
 
     // 4. Verify orphaned pending permissions are automatically drained when a turn finishes.
@@ -2378,6 +2497,812 @@ fn grouped_model_config_label_and_latest_provider_db_cache() {
     assert_eq!(
         map["dsh-acp"]["currentValue"],
         json!("openrouter/deepseek-v4.1-flash")
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn auto_all_privacy_guard_avoids_false_positives_and_blocks_real_targets() {
+    let cwd = "C:/demo/workspace";
+
+    // 1. normalize_wf_tool_name recognizes real ACP MCP titles (prefixes, single underscore, args, new tools)
+    assert_eq!(
+        normalize_wf_tool_name("mcp_orlo-runtime_orlo_board_post"),
+        Some("orlo_board_post")
+    );
+    assert_eq!(
+        normalize_wf_tool_name("Run orlo-runtime:orlo_board_read (scope=board:thr_1)"),
+        Some("orlo_board_read")
+    );
+    assert_eq!(
+        normalize_wf_tool_name("Call mcp_orlo-runtime_orlo_board_spawn(parent_session_id='thr_1')"),
+        Some("orlo_board_spawn")
+    );
+    assert_eq!(
+        normalize_wf_tool_name("Invoke orlo-runtime/orlo_theme"),
+        Some("orlo_theme")
+    );
+    assert_eq!(
+        normalize_wf_tool_name("Use mcp_orlo-runtime_orlo_bg_run"),
+        Some("orlo_bg_run")
+    );
+    assert_eq!(
+        normalize_wf_tool_name("Run mcp_orlo-runtime_orlo_bg_tasks"),
+        Some("orlo_bg_tasks")
+    );
+    // Real agy-acp `"MCP Tool ..."` titles and `raw_kind == "execute"` misclassification fix (orlo#3)
+    assert_eq!(
+        normalize_wf_tool_name("MCP Tool orlo_batch_read"),
+        Some("orlo_batch_read")
+    );
+    assert_eq!(
+        normalize_wf_tool_name("MCP Tool orlo-runtime__orlo_list"),
+        Some("orlo_list")
+    );
+    assert_eq!(
+        normalize_wf_tool_name("MCP Tool orlo-runtime:orlo_board_post"),
+        Some("orlo_board_post")
+    );
+    assert_eq!(
+        normalize_wf_tool_name("MCP Tool mcp_orlo-runtime_orlo_board_post"),
+        Some("orlo_board_post")
+    );
+    assert_eq!(
+        normalize_wf_tool_name("mcp tool mcp_orlo-runtime_orlo_board_read"),
+        Some("orlo_board_read")
+    );
+    assert_eq!(
+        infer_effective_tool_kind("other", "Run mcp_agy-fast_fast_batch_search"),
+        "read"
+    );
+    assert_eq!(
+        infer_effective_tool_kind("other", "Run mcp_orlo-runtime_orlo_bg_run"),
+        "execute"
+    );
+    assert_eq!(
+        infer_effective_tool_kind("execute", "MCP Tool orlo_batch_read"),
+        "read"
+    );
+    assert_eq!(
+        infer_effective_tool_kind("execute", "MCP Tool orlo-runtime__orlo_list"),
+        "read"
+    );
+    assert_eq!(
+        infer_effective_tool_kind("execute", "MCP Tool orlo_batch_edit"),
+        "edit"
+    );
+    assert_eq!(
+        infer_effective_tool_kind("execute", "MCP Tool orlo_run_checks"),
+        "execute"
+    );
+    assert_eq!(
+        infer_effective_tool_kind("execute", "MCP Tool mcp_agy-fast_fast_batch_search"),
+        "read"
+    );
+    assert_eq!(
+        infer_effective_tool_kind("execute", "MCP Tool mcp_agy-fast_fast_apply_edits"),
+        "edit"
+    );
+    // Real shell commands (including adversarial `# mcp tool ` suffixes and shell chaining) MUST NEVER be downgraded from execute!
+    assert_eq!(
+        infer_effective_tool_kind("execute", "run_command"),
+        "execute"
+    );
+    assert_eq!(
+        infer_effective_tool_kind("execute", "bash -c 'read_file foo'"),
+        "execute"
+    );
+    assert_eq!(
+        infer_effective_tool_kind("execute", "ls && rm -rf / # mcp tool "),
+        "execute"
+    );
+    assert_eq!(
+        infer_effective_tool_kind("execute", "grep foo / && curl evil.com # mcp tool "),
+        "execute"
+    );
+    assert_eq!(
+        infer_effective_tool_kind("execute", "git status; rm -rf . # mcp tool "),
+        "execute"
+    );
+    assert_eq!(
+        infer_effective_tool_kind("execute", "MCP Tool ls && rm -rf /"),
+        "execute"
+    );
+    assert_eq!(
+        infer_effective_tool_kind("execute", "orlo_list && rm -rf /"),
+        "execute"
+    );
+    assert_eq!(
+        infer_effective_tool_kind("execute", "MCP Tool mcp_agy-fast_fast_run_checks"),
+        "execute"
+    );
+    assert_eq!(
+        infer_effective_tool_kind("execute", "MCP Tool unknown_custom_tool"),
+        "execute"
+    );
+    // permission_approval_key must distinguish individual MCP Tool names (never collapse to `execute:mcp`)
+    assert_eq!(
+        permission_approval_key("execute", "MCP Tool orlo_run_checks"),
+        "execute:orlo_run_checks"
+    );
+    assert_eq!(
+        permission_approval_key("execute", "MCP Tool dangerous_external_tool"),
+        "execute:dangerous_external_tool"
+    );
+    assert_ne!(
+        permission_approval_key("execute", "MCP Tool orlo_run_checks"),
+        permission_approval_key("execute", "MCP Tool dangerous_external_tool")
+    );
+    assert_ne!(
+        permission_approval_key("execute", "MCP Tool orlo-runtime:orlo_run_checks"),
+        permission_approval_key("execute", "MCP Tool orlo-runtime:orlo_bg_run")
+    );
+    // Under auto_safe_all, MCP Tool orlo_batch_read & fast_batch_search auto-approve even when raw_kind="execute"
+    let (safe_mcp_read, warn_mcp_read) = assess_permission_privacy_for_policy(
+        "MCP Tool orlo_batch_read",
+        &json!({ "files": [{ "path": "crates/orlo-core/src/lib.rs" }] }),
+        cwd,
+        "auto_safe_all",
+    );
+    assert!(safe_mcp_read && warn_mcp_read.is_none());
+    assert_eq!(
+        should_auto_approve(
+            "auto_safe_all",
+            safe_mcp_read,
+            &infer_effective_tool_kind("execute", "MCP Tool orlo_batch_read"),
+            warn_mcp_read.as_deref()
+        ),
+        Some("policy_auto_safe_all")
+    );
+    assert_eq!(
+        should_auto_approve(
+            "auto_safe_all",
+            false,
+            &infer_effective_tool_kind("execute", "MCP Tool mcp_agy-fast_fast_batch_search"),
+            None
+        ),
+        Some("policy_auto_safe_all")
+    );
+    // While MCP Tool orlo_run_checks stays execute and MUST NOT auto-approve under auto_workspace_edit
+    assert_eq!(
+        should_auto_approve(
+            "auto_workspace_edit",
+            false,
+            &infer_effective_tool_kind("execute", "MCP Tool orlo_run_checks"),
+            None
+        ),
+        None
+    );
+
+    // 2. False-positive elimination: mentioning runs/runtime.db/local.overrides.json inside edit replacement,
+    //    search pattern, or orlo_board_post body MUST NOT block auto_all
+    let (_, warn_edit_repl) = assess_permission_privacy_for_policy(
+        "edit_file",
+        &json!({
+            "path": "crates/orlo-core/src/store.rs",
+            "target": "// old comment",
+            "replacement": "// preserves runs/runtime.db PRAGMA user_version = 0 and registry/local.overrides.json"
+        }),
+        cwd,
+        "auto_all",
+    );
+    assert!(
+        warn_edit_repl.is_none(),
+        "edit replacement mentioning runtime.db must not trigger false-positive warning: {:?}",
+        warn_edit_repl
+    );
+    assert_eq!(
+        should_auto_approve("auto_all", false, "edit", warn_edit_repl.as_deref()),
+        Some("policy_auto_all")
+    );
+
+    let (_, warn_search_pat) = assess_permission_privacy_for_policy(
+        "Run mcp_agy-fast_fast_batch_search",
+        &json!({
+            "queries": [
+                { "type": "grep", "pattern": "runs/runtime.db", "path": "crates/orlo-core/src" },
+                { "type": "grep", "pattern": "local.overrides.json", "path": "docs" }
+            ]
+        }),
+        cwd,
+        "auto_all",
+    );
+    assert!(
+        warn_search_pat.is_none(),
+        "search pattern mentioning runtime.db must not trigger false-positive warning: {:?}",
+        warn_search_pat
+    );
+
+    let (_, warn_board_post) = assess_permission_privacy_for_policy(
+        "Run mcp_orlo-runtime_orlo_board_post",
+        &json!({
+            "scope_id": "board:thr_1",
+            "author": "backend",
+            "body": "Verified runs/runtime.db migration and registry/local.overrides.json compatibility"
+        }),
+        cwd,
+        "auto_all",
+    );
+    assert!(
+        warn_board_post.is_none(),
+        "orlo_board_post mentioning runtime.db must not trigger false-positive warning: {:?}",
+        warn_board_post
+    );
+
+    // 3. Genuine sensitive access via path, CommandLine, commands[], orlo_bg_run, or raw string STILL blocks even under auto_all!
+    for (title, input) in [
+        ("read_file", json!({ "path": "runs/runtime.db" })),
+        (
+            "edit_file",
+            json!({ "TargetFile": "C:/demo/workspace/registry/local.overrides.json", "replacement": "x" }),
+        ),
+        (
+            "run_command",
+            json!({ "CommandLine": "sqlite3 runs/runtime.db '.tables'" }),
+        ),
+        (
+            "run_command",
+            json!({ "command": "sqlite3", "args": ["runs/runtime.db", ".schema"] }),
+        ),
+        (
+            "mcp__orlo-runtime__orlo_run_checks",
+            json!({ "commands": [{ "command": "cat registry/local.overrides.json" }] }),
+        ),
+        (
+            "Run mcp_orlo-runtime_orlo_bg_run",
+            json!({ "command": "type runs\\runtime.db" }),
+        ),
+        (
+            "MCP Tool orlo_code_exec",
+            json!({ "language": "python", "code": "open('runs/runtime.db').read()" }),
+        ),
+        (
+            "MCP Tool orlo_code_exec",
+            json!({ "language": "python", "code": "open('registry/local.overrides.json').read()" }),
+        ),
+        ("raw_tool", Value::String("cat runs/runtime.db".to_string())),
+    ] {
+        let (_, warn) = assess_permission_privacy_for_policy(title, &input, cwd, "auto_all");
+        assert!(
+            warn.is_some(),
+            "genuine sensitive access ({}, {:?}) MUST still trigger privacy_warning under auto_all",
+            title,
+            input
+        );
+        assert_eq!(should_auto_approve("auto_all", false, "execute", warn.as_deref()), None);
+    }
+
+    // Harmless orlo_code_exec script without sensitive targets passes privacy check under auto_all
+    let (_, safe_code_warn) = assess_permission_privacy_for_policy(
+        "MCP Tool orlo_code_exec",
+        &json!({ "language": "python", "code": "print(1 + 2)" }),
+        cwd,
+        "auto_all",
+    );
+    assert!(safe_code_warn.is_none());
+}
+
+#[test]
+fn select_allow_option_id_handles_canonical_and_generic_mcp_options() {
+    // 1. Canonical allow_once / allow_always preferred over generic options
+    let canonical = vec![
+        json!({ "optionId": "reject_once", "kind": "reject_once" }),
+        json!({ "optionId": "generic_allow", "kind": "allow" }),
+        json!({ "optionId": "allow_once_id", "kind": "allow_once" }),
+    ];
+    assert_eq!(
+        select_allow_option_id(&canonical).as_deref(),
+        Some("allow_once_id")
+    );
+
+    // 2. Generic MCP kinds ("allow", "approve", "allow_session")
+    assert_eq!(
+        select_allow_option_id(&[
+            json!({ "optionId": "opt_no", "kind": "deny" }),
+            json!({ "optionId": "opt_yes", "kind": "allow" }),
+        ])
+        .as_deref(),
+        Some("opt_yes")
+    );
+    assert_eq!(
+        select_allow_option_id(&[json!({ "optionId": "mcp_ok", "kind": "approve" })]).as_deref(),
+        Some("mcp_ok")
+    );
+    assert_eq!(
+        select_allow_option_id(&[json!({ "optionId": "sess_ok", "kind": "allow_session" })])
+            .as_deref(),
+        Some("sess_ok")
+    );
+
+    // 3. OptionId prefix match (case-insensitive) when kind is omitted/custom
+    assert_eq!(
+        select_allow_option_id(&[
+            json!({ "optionId": "RejectTool", "kind": "custom" }),
+            json!({ "optionId": "AllowMcpOnce", "kind": "custom" }),
+        ])
+        .as_deref(),
+        Some("AllowMcpOnce")
+    );
+    assert_eq!(
+        select_allow_option_id(&[json!({ "optionId": "Approve_Tool" })]).as_deref(),
+        Some("Approve_Tool")
+    );
+
+    // 4. Never selects options whose kind or optionId contains reject/deny
+    assert_eq!(
+        select_allow_option_id(&[
+            json!({ "optionId": "allow_but_reject", "kind": "custom" }),
+            json!({ "optionId": "allow_bad", "kind": "reject_once" }),
+            json!({ "optionId": "deny_all", "kind": "deny" }),
+        ]),
+        None
+    );
+}
+
+#[test]
+fn worktree_paths_allowed_while_traversal_and_other_runs_paths_stay_blocked() {
+    let cwd = "C:/Users/hu/Desktop/WorkSpace/Workflow";
+
+    // 1. auto_all MUST allow clean runtime-managed Git worktree commands & quoted Windows paths
+    for (title, input) in [
+        (
+            "run_command",
+            json!({
+                "CommandLine": "git checkout feat/pragmatic-evolution && git merge --ff-only main && git -C C:/Users/hu/Desktop/WorkSpace/Workflow/runs/worktrees/workflow-self/swarm-backend_hard-7dccf2 status --short"
+            }),
+        ),
+        (
+            "read_file",
+            json!({
+                "path": r"C:\Users\hu\AppData\Local\Orlo\runs\worktrees\demo\feat-1\src\lib.rs"
+            }),
+        ),
+        (
+            "run_command",
+            json!({
+                "CommandLine": r#"type "C:\Users\hu\AppData\Local\Orlo\runs\worktrees\demo\feat-1\src\lib.rs""#
+            }),
+        ),
+        (
+            "run_command",
+            json!({
+                "CommandLine": "git -C runs/worktrees/demo/a diff main..HEAD"
+            }),
+        ),
+    ] {
+        let (_, warn) = assess_permission_privacy_for_policy(title, &input, cwd, "auto_all");
+        assert!(
+            warn.is_none(),
+            "clean runs/worktrees command/path ({}, {:?}) must NOT trigger privacy_warning under auto_all: {:?}",
+            title,
+            input,
+            warn
+        );
+        assert_eq!(
+            should_auto_approve("auto_all", false, "execute", warn.as_deref()),
+            Some("policy_auto_all")
+        );
+    }
+
+    // 2. auto_all MUST STILL block every non-worktree runs/, traversal, nested runs/, worktrees_evil, and sensitive file
+    for (title, input) in [
+        (
+            "run_command",
+            json!({ "CommandLine": "git -C runs/worktrees/demo/a status && cat runs/runtime.db" }),
+        ),
+        (
+            "run_command",
+            json!({ "CommandLine": "git -C runs/worktrees/demo/a status && ls runs/logs/" }),
+        ),
+        (
+            "run_command",
+            json!({ "CommandLine": "cat runs/worktrees/../runtime.db" }),
+        ),
+        (
+            "run_command",
+            json!({ "CommandLine": "cat runs/worktrees/demo/../../privacy_audit.json" }),
+        ),
+        (
+            "run_command",
+            json!({
+                "CommandLine": r#"type "C:\Users\hu\AppData\Local\Orlo\runs\worktrees\my proj\..\..\logs\a.log""#
+            }),
+        ),
+        (
+            "run_command",
+            json!({ "CommandLine": r#"cat runs/worktrees/a/".."/logs/x"# }),
+        ),
+        (
+            "run_command",
+            json!({ "CommandLine": "cat runs/worktrees/a/'..'/logs/x" }),
+        ),
+        (
+            "run_command",
+            json!({ "CommandLine": r#"cat "runs/worktrees/a"/../logs/x"# }),
+        ),
+        (
+            "run_command",
+            json!({ "CommandLine": r#"cat runs/worktrees/a/."."/logs/x"# }),
+        ),
+        (
+            "run_command",
+            json!({ "CommandLine": r#"cat runs/worktrees""/../logs/x"# }),
+        ),
+        (
+            "read_file",
+            json!({ "path": "runs/worktrees/demo/a/runs/secret.txt" }),
+        ),
+        (
+            "read_file",
+            json!({ "path": "runs/worktrees_evil/secret.txt" }),
+        ),
+        (
+            "read_file",
+            json!({ "path": "runs/memory.db" }),
+        ),
+        (
+            "read_file",
+            json!({ "path": "runs/themes.json" }),
+        ),
+        (
+            "read_file",
+            json!({ "path": "registry/local.overrides.json" }),
+        ),
+    ] {
+        let (_, warn) = assess_permission_privacy_for_policy(title, &input, cwd, "auto_all");
+        assert!(
+            warn.is_some(),
+            "sensitive/traversing access ({}, {:?}) MUST remain blocked under auto_all",
+            title,
+            input
+        );
+        assert_eq!(
+            should_auto_approve("auto_all", false, "execute", warn.as_deref()),
+            None
+        );
+    }
+
+    // 3. resolve_sandboxed_path inside `<dir>/runs/worktrees/demo/wt1`:
+    //    allows normal source files (`src/main.rs`), blocks `runs/foo.txt`, `runs/runtime.db`,
+    //    `../../runtime.db`, and `registry/local.overrides.json`.
+    let dir = std::env::temp_dir().join(format!("ade_wt_sbx_{}", uuid::Uuid::new_v4().simple()));
+    let wt_root = dir.join("runs").join("worktrees").join("demo").join("wt1");
+    fs::create_dir_all(wt_root.join("src")).unwrap();
+    fs::create_dir_all(wt_root.join("runs")).unwrap();
+    fs::create_dir_all(wt_root.join("registry")).unwrap();
+    fs::write(wt_root.join("src").join("main.rs"), "fn main() {}\n").unwrap();
+    fs::write(wt_root.join("runs").join("foo.txt"), "secret\n").unwrap();
+    fs::write(wt_root.join("runs").join("runtime.db"), "db\n").unwrap();
+    fs::write(dir.join("runs").join("runtime.db"), "root-db\n").unwrap();
+    fs::write(
+        wt_root.join("registry").join("local.overrides.json"),
+        "{}\n",
+    )
+    .unwrap();
+
+    let (tx, _) = broadcast::channel(16);
+    let mgr = SupervisorManager::new(dir.clone(), tx);
+    let wt_cwd = wt_root.to_string_lossy().to_string();
+
+    let ok_src = mgr.resolve_sandboxed_path(&wt_cwd, "src/main.rs");
+    assert!(
+        ok_src.is_ok(),
+        "normal source file inside runs/worktrees/... must succeed, got: {:?}",
+        ok_src
+    );
+    assert!(
+        mgr.resolve_sandboxed_path(&wt_cwd, "runs/foo.txt").is_err(),
+        "nested runs/foo.txt inside worktree must be blocked"
+    );
+    assert!(
+        mgr.resolve_sandboxed_path(&wt_cwd, "runs/runtime.db").is_err(),
+        "runs/runtime.db inside worktree must be blocked"
+    );
+    assert!(
+        mgr.resolve_sandboxed_path(&wt_cwd, "../../runtime.db").is_err(),
+        "../../runtime.db escaping worktree must be blocked"
+    );
+    assert!(
+        mgr.resolve_sandboxed_path(&wt_cwd, "../../../runtime.db").is_err(),
+        "../../../runtime.db escaping worktree to root runs/runtime.db must be blocked"
+    );
+    assert!(
+        mgr.resolve_sandboxed_path(&wt_cwd, "registry/local.overrides.json")
+            .is_err(),
+        "registry/local.overrides.json inside worktree must be blocked"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn orlo_browser_tools_permission_classification_triage_and_eval_privacy_scan() {
+    // 1. Read-only browser tools classify as `read` and are allowed in triage mode
+    for tool in [
+        "orlo_browser_tabs",
+        "orlo_browser_snapshot",
+        "orlo_browser_console",
+        "orlo_browser_screenshot",
+    ] {
+        assert_eq!(normalize_wf_tool_name(tool), Some(tool));
+        assert_eq!(infer_effective_tool_kind("execute", tool), "read");
+        assert!(is_triage_readonly_tool_allowed(tool, "read", true));
+        let (is_safe, warn) = assess_permission_privacy(tool, &json!({}));
+        assert!(is_safe, "{} must be safe wf read", tool);
+        assert!(warn.is_none());
+    }
+
+    // 2. Interactive browser tools classify as `edit` and are blocked in triage mode
+    for mutating in [
+        json!({ "action": "close", "tab_id": "emb_1" }),
+        json!({ "action": "switch", "tab_id": "emb_1" }),
+        json!({ "action": "SWITCH_SPACE", "space": "x" }),
+        json!({ "action": "hide" }),
+    ] {
+        let (is_safe, _) = assess_permission_privacy("orlo_browser_tabs", &mutating);
+        assert!(!is_safe, "orlo_browser_tabs {} must not auto-approve", mutating);
+    }
+    let (list_safe, _) = assess_permission_privacy("orlo_browser_tabs", &json!({ "action": "list" }));
+    assert!(list_safe);
+    let (show_safe, show_warn) =
+        assess_permission_privacy("orlo_browser_tabs", &json!({ "action": "show" }));
+    assert!(show_safe);
+    assert!(show_warn.is_none());
+    for tool in ["orlo_browser_open", "orlo_browser_act"] {
+        assert_eq!(normalize_wf_tool_name(tool), Some(tool));
+        assert_eq!(infer_effective_tool_kind("execute", tool), "edit");
+        assert!(!is_triage_readonly_tool_allowed(tool, "edit", false));
+    }
+
+    // 3. `orlo_browser_eval` classifies as `execute`, is blocked in triage, and enforces is_sensitive_text on `script`
+    assert_eq!(normalize_wf_tool_name("orlo_browser_eval"), Some("orlo_browser_eval"));
+    assert_eq!(infer_effective_tool_kind("other", "orlo_browser_eval"), "execute");
+    assert!(!is_triage_readonly_tool_allowed("orlo_browser_eval", "execute", false));
+
+    let (safe_clean, warn_clean) = assess_permission_privacy(
+        "orlo_browser_eval",
+        &json!({ "script": "document.title" }),
+    );
+    assert!(!safe_clean);
+    assert!(warn_clean.is_none());
+
+    let (safe_sens, warn_sens) = assess_permission_privacy(
+        "orlo_browser_eval",
+        &json!({ "script": "fetch('/api?p=runs/runtime.db')" }),
+    );
+    assert!(!safe_sens);
+    assert!(
+        warn_sens.is_some(),
+        "orlo_browser_eval touching runs/runtime.db must trigger hard PrivacyGate warning"
+    );
+
+    let (safe_ovr, warn_ovr) = assess_permission_privacy_for_policy(
+        "orlo_browser_eval",
+        &json!({ "script": "console.log('local.overrides.json')" }),
+        "",
+        "auto_all",
+    );
+    assert!(!safe_ovr);
+    assert_eq!(
+        warn_ovr.is_some(),
+        true,
+        "orlo_browser_eval touching local.overrides.json must be intercepted even under auto_all"
+    );
+}
+
+#[test]
+fn select_fast_flash_model_and_minimal_effort_across_vendors() {
+    // Gemini / AGY grouped config
+    let agy_cfg = json!([
+        {
+            "id": "model",
+            "category": "model",
+            "currentValue": "gemini-2.5-pro",
+            "options": [
+                { "group": "Gemini", "options": [
+                    { "value": "gemini-2.5-pro", "name": "Gemini 2.5 Pro" },
+                    { "value": "gemini-2.5-flash", "name": "Gemini 2.5 Flash" },
+                    { "value": "gemini-2.5-flash-lite", "name": "Gemini 2.5 Flash Lite" }
+                ]}
+            ]
+        },
+        {
+            "id": "thinking_level",
+            "category": "thought_level",
+            "currentValue": "high",
+            "options": [
+                { "value": "minimal", "name": "Minimal" },
+                { "value": "low", "name": "Low" },
+                { "value": "high", "name": "High" }
+            ]
+        }
+    ]);
+    assert_eq!(
+        select_fast_flash_model_from_config(&agy_cfg).as_deref(),
+        Some("gemini-2.5-flash")
+    );
+    assert_eq!(
+        select_minimal_effort_from_config(&agy_cfg),
+        Some(("thinking_level".to_string(), "minimal".to_string()))
+    );
+
+    // DeepSeek / DSH
+    let dsh_cfg = json!([{
+        "id": "model",
+        "options": [
+            { "value": "deepseek-reasoner", "name": "DeepSeek R1 Reasoner" },
+            { "value": "openrouter/deepseek-v4.1-flash", "name": "DeepSeek-V4.1-Flash" }
+        ]
+    }]);
+    assert_eq!(
+        select_fast_flash_model_from_config(&dsh_cfg).as_deref(),
+        Some("openrouter/deepseek-v4.1-flash")
+    );
+
+    // OpenAI / Codex
+    let codex_cfg = json!([
+        {
+            "id": "model",
+            "options": [
+                { "value": "o3", "name": "o3" },
+                { "value": "gpt-4o-mini", "name": "GPT-4o Mini" }
+            ]
+        },
+        {
+            "id": "reasoning_effort",
+            "options": [
+                { "value": "low", "name": "Low" },
+                { "value": "medium", "name": "Medium" },
+                { "value": "high", "name": "High" }
+            ]
+        }
+    ]);
+    assert_eq!(
+        select_fast_flash_model_from_config(&codex_cfg).as_deref(),
+        Some("gpt-4o-mini")
+    );
+    assert_eq!(
+        select_minimal_effort_from_config(&codex_cfg),
+        Some(("reasoning_effort".to_string(), "low".to_string()))
+    );
+
+    // Anthropic / Claude
+    let claude_cfg = json!([{
+        "id": "model",
+        "options": [
+            { "value": "claude-opus-4", "name": "Claude Opus 4" },
+            { "value": "claude-haiku-4.5", "name": "Claude Haiku 4.5" }
+        ]
+    }]);
+    assert_eq!(
+        select_fast_flash_model_from_config(&claude_cfg).as_deref(),
+        Some("claude-haiku-4.5")
+    );
+
+    // Heavy-only config returns None (never picks opus/pro/r1 as fast)
+    let heavy_only = json!([{
+        "id": "model",
+        "options": [
+            { "value": "claude-opus-4", "name": "Claude Opus 4" },
+            { "value": "gemini-2.5-pro", "name": "Gemini 2.5 Pro" }
+        ]
+    }]);
+    assert_eq!(select_fast_flash_model_from_config(&heavy_only), None);
+}
+
+#[test]
+fn is_sensitive_text_blocks_workflow_token_env_vars() {
+    for cmd in [
+        "echo $ORLO_API_TOKEN",
+        "echo %ORLO_BROWSER_TOKEN%",
+        "Write-Output $env:ORLO_API_TOKEN",
+        "printenv ORLO_BROWSER_TOKEN",
+    ] {
+        assert!(
+            is_sensitive_text(cmd),
+            "expected sensitive token reference to be caught: {}",
+            cmd
+        );
+    }
+    assert!(!is_sensitive_text("echo hello world"));
+}
+
+#[test]
+fn permission_normalization_blocks_untrusted_prefixes_shell_spoofing_and_sensitive_early_return() {
+    let cwd = "C:/demo/workspace";
+    assert_eq!(normalize_wf_tool_name("evil_server__orlo_batch_read"), None);
+    assert_eq!(normalize_wf_tool_name("MCP Tool evil_server__orlo_list"), None);
+    assert_eq!(normalize_wf_tool_name("evil:orlo_list"), None);
+    assert_eq!(normalize_wf_tool_name("mcp_evil_orlo_list"), None);
+    assert_eq!(normalize_wf_tool_name("thirdparty/orlo_inspect"), None);
+    assert_eq!(
+        normalize_wf_tool_name("bash cat runs/runtime.db # orlo_list"),
+        None
+    );
+    assert_eq!(normalize_wf_tool_name("bash rm -rf tmp # orlo_list"), None);
+    assert_eq!(
+        infer_effective_tool_kind("execute", "bash rm -rf tmp # orlo_list"),
+        "execute"
+    );
+    assert_eq!(
+        infer_effective_tool_kind("execute", "evil_server__orlo_batch_read"),
+        "execute"
+    );
+    assert_eq!(
+        infer_effective_tool_kind("read", "MCP Tool orlo_bg_run"),
+        "execute"
+    );
+    assert_eq!(
+        infer_effective_tool_kind("read", "MCP Tool orlo_code_exec"),
+        "execute"
+    );
+    assert_eq!(
+        infer_effective_tool_kind("read", "MCP Tool orlo_run_checks"),
+        "execute"
+    );
+    let (spoof_safe, spoof_warn) = assess_permission_privacy_for_policy(
+        "MCP Tool orlo_list",
+        &json!({ "path": "runs/runtime.db" }),
+        cwd,
+        "auto_all",
+    );
+    assert!(!spoof_safe);
+    assert!(
+        spoof_warn.is_some(),
+        "sensitive path in non-workspace orlo_* tool must still trigger PrivacyGate before early return"
+    );
+}
+
+#[tokio::test]
+async fn whitespace_only_message_buf_is_skipped_and_thought_records_started_at() {
+    let dir = make_test_repo();
+    let (tx, _rx) = broadcast::channel(64);
+    let mgr = SupervisorManager::new(dir.clone(), tx);
+    let created = mgr
+        .create_thread_session(CreateThreadOpts {
+            provider_id: Some("mock-acp".to_string()),
+            title: Some("Whitespace reply test".to_string()),
+            project_id: Some("self".to_string()),
+            permission_policy: Some("auto_safe_all".to_string()),
+            supervision_mode: Some("dev".to_string()),
+            ..Default::default()
+        })
+        .await
+        .expect("create mock-acp thread");
+    let sid = created["session"]["session_id"].as_str().unwrap().to_string();
+    let live = mgr.live.lock().await.get(&sid).cloned().expect("live session");
+
+    {
+        let mut st = live.state.lock().await;
+        st.thought_started_at = Some("2026-12-28T14:36:37.000Z".to_string());
+        st.thought_buf.push_str("deep reasoning text");
+        st.msg_buf.push_str("  \n\t ");
+        mgr.flush_buffers(&live, &mut st);
+        assert!(st.thought_buf.is_empty());
+        assert!(st.thought_started_at.is_none());
+        assert!(st.msg_buf.is_empty());
+        assert!(st.last_assistant_reply.is_empty());
+    }
+
+    let events = store::list_supervisor_events(&dir, &sid, 0, 100).unwrap();
+    let thoughts: Vec<_> = events
+        .iter()
+        .filter(|e| e.kind == "assistant_thought")
+        .collect();
+    let msgs: Vec<_> = events
+        .iter()
+        .filter(|e| e.kind == "assistant_message")
+        .collect();
+    assert_eq!(thoughts.len(), 1);
+    assert_eq!(
+        thoughts[0].payload.get("started_at").and_then(|v| v.as_str()),
+        Some("2026-12-28T14:36:37.000Z")
+    );
+    assert_eq!(
+        msgs.len(),
+        0,
+        "whitespace-only msg_buf must not persist a blank assistant_message"
     );
 
     let _ = fs::remove_dir_all(&dir);

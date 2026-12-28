@@ -24,6 +24,7 @@ use axum::Router;
 use tower_http::cors::{AllowHeaders, AllowMethods, AllowOrigin, CorsLayer};
 
 use crate::routes::bots::*;
+use crate::routes::browser::*;
 use crate::routes::programs::*;
 use crate::routes::projects::*;
 use crate::routes::pty::*;
@@ -54,6 +55,22 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/pty/sessions/{session_id}/stream", get(api_pty_stream))
         .route("/api/pty/sessions/{session_id}/input", post(api_pty_input))
         .route("/api/pty/sessions/{session_id}/resize", post(api_pty_resize))
+        // Built-In Desktop WebView2 Embedded Browser Bridge
+        .route("/api/browser/status", get(api_browser_status))
+        .route("/api/browser/open", post(api_browser_open))
+        .route("/api/browser/tabs/switch", post(api_browser_switch_tab))
+        .route("/api/browser/tabs/close", post(api_browser_close_tab))
+        .route("/api/browser/spaces/switch", post(api_browser_switch_space))
+        .route("/api/browser/navigate", post(api_browser_navigate))
+        .route("/api/browser/history", post(api_browser_history))
+        .route("/api/browser/snapshot", post(api_browser_snapshot))
+        .route("/api/browser/act", post(api_browser_act))
+        .route("/api/browser/eval", post(api_browser_eval))
+        .route("/api/browser/console", post(api_browser_console))
+        .route("/api/browser/viewport", post(api_browser_viewport))
+        .route("/api/browser/screenshot", post(api_browser_screenshot))
+        .route("/api/browser/panel", post(api_browser_panel))
+        .route("/api/browser/captures/{filename}", get(api_browser_get_capture))
         // Health & Overview
         .route("/api/health", get(api_health))
         .route("/api/overview", get(api_overview))
@@ -388,6 +405,14 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/swarm/runs/{run_id}", get(api_get_swarm_run))
         .route("/api/swarm/runs/{run_id}/spawn", post(api_spawn_swarm_bot))
         .route("/api/swarm/runs/{run_id}/control", post(api_control_swarm))
+        .route("/api/swarm/boards", get(api_list_swarm_boards))
+        .route("/api/swarm/boards/spawn", post(api_spawn_swarm_board))
+        .route("/api/swarm/boards/{scope_id}", get(api_get_swarm_board))
+        .route("/api/swarm/boards/{scope_id}/post", post(api_post_swarm_board))
+        .route(
+            "/api/swarm/boards/{scope_id}/control",
+            post(api_control_swarm_board),
+        )
         // Batch 7: Workflows, Declarative Graph IR, Skills & Studio Copilot
         .route("/api/workflows", get(api_list_workflows).post(api_create_workflow))
         .route("/api/workflows/reload", post(api_reload_workflows))

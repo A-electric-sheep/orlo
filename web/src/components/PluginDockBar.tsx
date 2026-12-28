@@ -1,33 +1,35 @@
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { CircleDot, Maximize2, Pin, SlidersHorizontal } from "lucide-react";
+import { makePluginWorkbenchTab, useGraphStore } from "../stores/graphStore";
 import { useRunStore } from "../stores/runStore";
 import {
+  isPluginHeaderCapable,
   isPluginUiCapable,
   resolveBubbleEnabled,
   resolveDockVisible,
+  resolveHeaderVisible,
+  resolvePluginDockAction,
+  resolvePluginShortLabel,
+  resolveSplitPaneEnabled,
   usePluginUiStore,
 } from "../stores/pluginUiStore";
 import { useWindowStore } from "../stores/windowStore";
 import type { PluginInfo } from "../types";
 import { getPluginProxyUrl, PluginGlyph, PluginWidgetCard } from "./PluginMiniWidget";
 
-function shortPluginLabel(p: PluginInfo): string {
-  const id = p.tool_id || p.id || "";
-  if (id === "serialkit") return "串口";
-  if (id === "dsh-visio") return "Visio";
-  if (id === "mcu-svd-cdb") return "MCU库";
-  if (id === "local-media") return "本地媒体";
-  const lbl = (p.label || id).trim();
-  return lbl.length > 10 ? `${lbl.slice(0, 10)}…` : lbl;
-}
-
 export function openPluginFloatingWindow(p: PluginInfo) {
   const id = p.tool_id || p.id || "";
   if (!id || id === "orlo-runtime" || p.builtin) return;
-  const saved = usePluginUiStore.getState().windowRects[id];
-  const defaultW = saved?.w ?? p.ui?.default_width ?? 920;
-  const defaultH = saved?.h ?? p.ui?.default_height ?? 620;
+  const uiState = usePluginUiStore.getState();
+  if (uiState.activeSplitPluginId === id) {
+    uiState.closePluginSplitPane();
+  }
+  const saved = uiState.windowRects[id];
+  const rawW = saved?.w ?? p.ui?.default_width ?? 920;
+  const rawH = saved?.h ?? p.ui?.default_height ?? 640;
+  const defaultW = p.has_embedded_webview ? Math.max(780, rawW) : rawW;
+  const defaultH = p.has_embedded_webview ? Math.max(540, rawH) : rawH;
   useWindowStore.getState().openWindow({
     id: `plugin-console-${id}`,
     kind: "plugin_console",
@@ -50,13 +52,17 @@ export const PluginDockBar: React.FC<{
   const focusWindow = useWindowStore((s) => s.focusWindow);
 
   const dockVisible = usePluginUiStore((s) => s.dockVisible);
+  const headerVisible = usePluginUiStore((s) => s.headerVisible);
   const bubbleEnabled = usePluginUiStore((s) => s.bubbleEnabled);
   const pinnedInThread = usePluginUiStore((s) => s.pinnedInThread);
   const openPopoverId = usePluginUiStore((s) => s.openDockPopoverId);
+  const activeSplitPluginId = usePluginUiStore((s) => s.activeSplitPluginId);
   const setOpenPopoverId = usePluginUiStore((s) => s.setOpenDockPopoverId);
   const setDockVisible = usePluginUiStore((s) => s.setDockVisible);
+  const setHeaderVisible = usePluginUiStore((s) => s.setHeaderVisible);
   const setBubbleEnabled = usePluginUiStore((s) => s.setBubbleEnabled);
   const togglePinInThread = usePluginUiStore((s) => s.togglePinInThread);
+  const togglePluginSplitPane = usePluginUiStore((s) => s.togglePluginSplitPane);
   const liveDockSummaries = usePluginUiStore((s) => s.liveDockSummaries);
   const setLiveDockSummary = usePluginUiStore((s) => s.setLiveDockSummary);
 
@@ -232,12 +238,14 @@ export const PluginDockBar: React.FC<{
 
   return (
     <div className={`ade-plugin-dock ${triggerOnly ? "is-trigger-only" : ""}`} ref={wrapRef}>
-      <div className="ade-plugin-dock-chips" role="toolbar" aria-label="插件快捷小窗">
-        {!triggerOnly &&
-          visiblePlugins.map((p) => {
+      {!triggerOnly && visiblePlugins.length > 0 && (
+        <div className="ade-plugin-dock-chips" role="toolbar" aria-label="插件快捷小窗">
+          {visiblePlugins.map((p) => {
             const pid = p.tool_id || p.id || "";
             const live = liveDockSummaries[pid];
+            const dockAction = resolvePluginDockAction(p);
             const isOpen = openPopoverId === pid;
+            const isSplitOpen = dockAction === "split_pane" && activeSplitPluginId === pid;
             const win = openWindows.find((w) => w.id === `plugin-console-${pid}`);
             const isFloatOpen = Boolean(win && !win.minimized);
             const isOnline = live
@@ -256,22 +264,51 @@ export const PluginDockBar: React.FC<{
             const chipText =
               pid === "serialkit" && live && live.connected
                 ? `${live.label}${live.rate ? ` ${live.rate}/s` : ""}`
-                : shortPluginLabel(p);
+                : resolvePluginShortLabel(p);
 
             const statusNote =
               pid === "serialkit" && live && !live.connected
                 ? `（${live.label}）`
                 : "";
 
+            const actionHint =
+              dockAction === "split_pane"
+                ? "单击切换右侧分栏 · 双击弹出悬浮窗"
+                : dockAction === "floating"
+                  ? "单击打开悬浮窗"
+                  : dockAction === "workbench"
+                    ? "单击进入全屏工作台 · 双击弹出悬浮窗"
+                    : "单击展开小窗 · 双击弹出悬浮窗";
+
             return (
               <button
                 key={pid}
                 type="button"
-                className={`ade-plugin-dock-chip ${isOpen ? "is-open" : ""} ${isFloatOpen ? "is-floating" : ""}`}
-                aria-expanded={isOpen}
-                title={`${p.label || pid}${statusNote} · 单击展开小窗 · 双击弹出悬浮窗`}
+                className={`ade-plugin-dock-chip ${isOpen || isSplitOpen ? "is-open" : ""} ${isFloatOpen ? "is-floating" : ""}`}
+                aria-expanded={dockAction === "popover" ? isOpen : undefined}
+                aria-pressed={dockAction === "split_pane" ? isSplitOpen : undefined}
+                title={`${p.label || pid}${statusNote} · ${actionHint}`}
                 onClick={() => {
                   setManageOpen(false);
+                  if (dockAction === "split_pane" && resolveSplitPaneEnabled(p)) {
+                    setOpenPopoverId(null);
+                    togglePluginSplitPane(pid);
+                    return;
+                  }
+                  if (dockAction === "floating") {
+                    setOpenPopoverId(null);
+                    if (win) {
+                      focusWindow(win.id);
+                    } else {
+                      openPluginFloatingWindow(p);
+                    }
+                    return;
+                  }
+                  if (dockAction === "workbench") {
+                    setOpenPopoverId(null);
+                    useGraphStore.getState().setActiveTab(makePluginWorkbenchTab(pid));
+                    return;
+                  }
                   setOpenPopoverId(isOpen ? null : pid);
                 }}
                 onDoubleClick={() => {
@@ -284,33 +321,34 @@ export const PluginDockBar: React.FC<{
                 }}
               >
                 <span className="ade-plugin-dock-glyph">
-                  <PluginGlyph pluginId={pid} size={12} />
+                  <PluginGlyph plugin={p} pluginId={pid} size={12} />
                 </span>
                 <span className={`dot ${dotClass}`} style={{ width: 5, height: 5 }} />
                 <span className="ade-plugin-dock-label">{chipText}</span>
               </button>
             );
           })}
+        </div>
+      )}
 
-        <button
-          type="button"
-          className={`ade-plugin-dock-mgr-btn ${manageOpen ? "active" : ""}`}
-          data-testid="plugin-dock-mgr-btn"
-          aria-expanded={manageOpen}
-          title={
-            triggerOnly
-              ? `插件小窗与悬浮球（已安装 ${capablePlugins.length} 个插件，进入会话后显示底栏胶囊）`
-              : "管理底栏插件小窗与悬浮球"
-          }
-          onClick={() => {
-            setOpenPopoverId(null);
-            setManageOpen((v) => !v);
-          }}
-        >
-          <SlidersHorizontal size={12} />
-          {!triggerOnly && visiblePlugins.length === 0 && <span>插件小窗</span>}
-        </button>
-      </div>
+      <button
+        type="button"
+        className={`ade-plugin-dock-mgr-btn ${manageOpen ? "active" : ""}`}
+        data-testid="plugin-dock-mgr-btn"
+        aria-expanded={manageOpen}
+        title={
+          triggerOnly
+            ? `插件小窗与悬浮球（已安装 ${capablePlugins.length} 个插件，进入会话后显示底栏胶囊）`
+            : "管理底栏插件小窗与悬浮球"
+        }
+        onClick={() => {
+          setOpenPopoverId(null);
+          setManageOpen((v) => !v);
+        }}
+      >
+        <SlidersHorizontal size={12} />
+        {!triggerOnly && visiblePlugins.length === 0 && <span>插件小窗</span>}
+      </button>
 
       {/* Upward Mini-Window Popover (Portaled to body so ancestor overflow never clips it) */}
       {activePopoverPlugin && anchorPos &&
@@ -388,14 +426,16 @@ export const PluginDockBar: React.FC<{
               {capablePlugins.map((p) => {
                 const pid = p.tool_id || p.id || "";
                 const inDock = resolveDockVisible(p, dockVisible);
+                const headerCapable = isPluginHeaderCapable(p);
+                const inHeader = headerCapable ? resolveHeaderVisible(p, headerVisible) : false;
                 const inBubble = resolveBubbleEnabled(p, bubbleEnabled);
                 const isPinned = pinnedList.includes(pid);
-                const hasAnySurface = inDock || isPinned || inBubble;
+                const hasAnySurface = inDock || inHeader || isPinned || inBubble;
                 const subText = p.web_url || (p.has_bridge ? "原生本地桥接" : pid);
                 return (
                   <div key={pid} className="ade-plugin-dock-mgr-row">
                     <span className={`ade-plugin-dock-mgr-icon ${hasAnySurface ? "is-active" : ""}`}>
-                      <PluginGlyph pluginId={pid} size={14} />
+                      <PluginGlyph plugin={p} pluginId={pid} size={14} />
                     </span>
                     <div className="ade-plugin-dock-mgr-info">
                       <div className="ade-plugin-dock-mgr-name" title={p.label || pid}>
@@ -411,11 +451,33 @@ export const PluginDockBar: React.FC<{
                         role="group"
                         aria-label={`${p.label || pid} 显示位置`}
                       >
+                        {headerCapable && (
+                          <button
+                            type="button"
+                            className={`ade-mgr-toggle ${inHeader ? "on" : ""}`}
+                            data-testid={`dock-mgr-header-toggle-${pid}`}
+                            aria-pressed={inHeader}
+                            disabled={!p.enabled}
+                            title={
+                              p.enabled
+                                ? "在对话顶栏右侧显示快捷图标"
+                                : "插件已停用，请先在插件管理中启用"
+                            }
+                            onClick={() => setHeaderVisible(pid, !inHeader)}
+                          >
+                            顶栏
+                          </button>
+                        )}
                         <button
                           type="button"
                           className={`ade-mgr-toggle ${inDock ? "on" : ""}`}
                           aria-pressed={inDock}
-                          title="在输入框底栏显示快捷胶囊"
+                          disabled={!p.enabled}
+                          title={
+                            p.enabled
+                              ? "在输入框底栏显示快捷胶囊"
+                              : "插件已停用，请先在插件管理中启用"
+                          }
                           onClick={() => setDockVisible(pid, !inDock)}
                         >
                           底栏
@@ -434,7 +496,12 @@ export const PluginDockBar: React.FC<{
                           type="button"
                           className={`ade-mgr-toggle ${inBubble ? "on" : ""}`}
                           aria-pressed={inBubble}
-                          title="开启可拖动三态悬浮球"
+                          disabled={!p.enabled}
+                          title={
+                            p.enabled
+                              ? "开启可拖动三态悬浮球"
+                              : "插件已停用，请先在插件管理中启用"
+                          }
                           onClick={() => setBubbleEnabled(pid, !inBubble)}
                         >
                           <CircleDot size={10} />

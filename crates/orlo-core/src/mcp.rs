@@ -107,6 +107,10 @@ pub struct ExternalPluginUpsertInput {
     pub ui: Option<Value>,
     #[serde(default)]
     pub mcp: Option<Value>,
+    #[serde(default)]
+    pub native_dock: Option<Value>,
+    #[serde(default)]
+    pub embedded_webview: Option<Value>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
@@ -129,6 +133,10 @@ pub struct ExternalPluginPatchInput {
     pub ui: Option<Value>,
     #[serde(default)]
     pub mcp: Option<Value>,
+    #[serde(default)]
+    pub native_dock: Option<Value>,
+    #[serde(default)]
+    pub embedded_webview: Option<Value>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
@@ -486,6 +494,12 @@ pub fn upsert_external_plugin(
     if let Some(mcp_val) = input.mcp {
         obj.insert("mcp".to_string(), mcp_val);
     }
+    if let Some(nd_val) = input.native_dock {
+        obj.insert("native_dock".to_string(), nd_val);
+    }
+    if let Some(ew_val) = input.embedded_webview {
+        obj.insert("embedded_webview".to_string(), ew_val);
+    }
 
     write_local_overrides_doc(data_dir, &doc)?;
     Ok(tid)
@@ -514,6 +528,8 @@ pub fn patch_external_plugin(
             client_script: patch.client_script,
             ui: patch.ui,
             mcp: patch.mcp,
+            native_dock: patch.native_dock,
+            embedded_webview: patch.embedded_webview,
         },
     )
 }
@@ -1868,6 +1884,12 @@ impl PluginProbeManager {
                 "client_script": cfg.get("client_script").cloned().unwrap_or(Value::Null),
                 "has_bridge": cfg.get("bridge_script").and_then(|v| v.as_str()).map(|s| !s.trim().is_empty()).unwrap_or(false),
                 "has_client_bundle": resolve_plugin_client_script(data_dir, tid).is_some(),
+                "has_native_dock": cfg.get("native_dock").is_some_and(|v| v.is_object()),
+                "has_embedded_webview": cfg
+                    .get("embedded_webview")
+                    .and_then(|v| v.as_object())
+                    .map(|o| o.get("enabled").and_then(|b| b.as_bool()).unwrap_or(true))
+                    .unwrap_or(false),
                 "ui": cfg.get("ui").cloned().unwrap_or(Value::Null),
                 "status": outcome.status,
                 "latency_ms": outcome.latency_ms,

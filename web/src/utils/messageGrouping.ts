@@ -141,10 +141,15 @@ export function groupMessagesForRender(
   };
 
   const cancelledBeforeIdx = new Set<number>();
+  let lastUserCreatedAt: string | undefined;
   for (let i = 0; i < messages.length; i++) {
     const m = messages[i];
     const isTraceItem =
       m.role === "thought" || m.kind === "thought" || m.role === "tool" || m.kind === "tool_call";
+
+    if (m.role === "assistant" && m.kind !== "error" && !String(m.content || "").trim()) {
+      continue;
+    }
 
     if (m.role === "system" && m.kind === "turn_cancelled") {
       flushTrace(m.created_at);
@@ -181,12 +186,21 @@ export function groupMessagesForRender(
     if (isTraceItem) {
       const tracePid =
         (m.meta?.provider_id ? String(m.meta.provider_id) : undefined) || activeProviderId;
+      let itemStartTs = m.started_at || m.created_at;
+      if (!m.started_at && (m.role === "thought" || m.kind === "thought") && lastUserCreatedAt) {
+        const uMs = Date.parse(lastUserCreatedAt);
+        const mMs = m.created_at ? Date.parse(m.created_at) : Number.NaN;
+        if (Number.isFinite(uMs) && (!Number.isFinite(mMs) || uMs <= mMs)) {
+          itemStartTs = lastUserCreatedAt;
+        }
+      }
+      lastUserCreatedAt = undefined;
       if (!currentTrace) {
         currentTrace = {
           type: "trace",
           id: `trace-${m.id ?? i}`,
           items: [m],
-          startTs: m.created_at,
+          startTs: itemStartTs,
           endTs: m.created_at,
           providerId: tracePid,
         };
@@ -199,6 +213,7 @@ export function groupMessagesForRender(
 
     if (m.role === "user") {
       flushTrace();
+      lastUserCreatedAt = m.created_at;
       blocks.push({ type: "user", msg: m, origIdx: i });
       continue;
     }

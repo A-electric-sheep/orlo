@@ -26,7 +26,7 @@ use std::fs;
 #[allow(unused_imports)]
 use std::path::{Path, PathBuf};
 #[allow(unused_imports)]
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, OnceLock, Weak};
 #[allow(unused_imports)]
 use std::time::{Duration, Instant, UNIX_EPOCH};
 #[allow(unused_imports)]
@@ -42,8 +42,14 @@ pub const SAFE_WF_READ_TOOLS: &[&str] = &[
     "orlo_memory_list",
     "orlo_acp_catalog",
     "orlo_acp_status",
+    "orlo_board_read",
     "orlo_batch_search",
     "orlo_batch_read",
+    "orlo_browser_tabs",
+    "orlo_browser_snapshot",
+    "orlo_browser_console",
+    "orlo_browser_screenshot",
+    "orlo_browser_viewport",
 ];
 
 pub const ALL_WF_TOOLS: &[&str] = &[
@@ -61,6 +67,9 @@ pub const ALL_WF_TOOLS: &[&str] = &[
     "orlo_acp_fanout",
     "orlo_acp_status",
     "orlo_acp_steer",
+    "orlo_board_spawn",
+    "orlo_board_post",
+    "orlo_board_read",
     "orlo_start",
     "orlo_resume_retry",
     "orlo_propose_evolution",
@@ -69,11 +78,52 @@ pub const ALL_WF_TOOLS: &[&str] = &[
     "orlo_batch_edit",
     "orlo_run_checks",
     "orlo_code_exec",
+    "orlo_theme",
+    "orlo_bg_run",
+    "orlo_bg_tasks",
+    "orlo_browser_open",
+    "orlo_browser_tabs",
+    "orlo_browser_snapshot",
+    "orlo_browser_act",
+    "orlo_browser_eval",
+    "orlo_browser_console",
+    "orlo_browser_screenshot",
+    "orlo_browser_viewport",
 ];
 
 pub const SAFE_ACP_READ_KINDS: &[&str] = &["read", "search", "fetch"];
 
+pub const SAFE_ACP_TRIAGE_KINDS: &[&str] = &["read", "search", "fetch", "think"];
+
 pub const SAFE_ACP_EDIT_KINDS: &[&str] = &["edit", "write"];
+
+/// Workflow MCP tools allowed under `triage` read-only mode:
+/// strictly read-only inspection tools, L2 human-gated evolution proposals, and
+/// sub-delegation calls (which themselves are forcibly narrowed to `triage`).
+pub const TRIAGE_ALLOWED_WF_TOOLS: &[&str] = &[
+    "orlo_list",
+    "orlo_inspect",
+    "orlo_query_knowledge",
+    "orlo_list_proposals",
+    "orlo_locks",
+    "orlo_memory_search",
+    "orlo_memory_list",
+    "orlo_acp_catalog",
+    "orlo_acp_status",
+    "orlo_board_read",
+    "orlo_board_post",
+    "orlo_board_spawn",
+    "orlo_batch_search",
+    "orlo_batch_read",
+    "orlo_browser_tabs",
+    "orlo_browser_snapshot",
+    "orlo_browser_console",
+    "orlo_browser_screenshot",
+    "orlo_browser_viewport",
+    "orlo_propose_evolution",
+    "orlo_acp_delegate",
+    "orlo_acp_fanout",
+];
 
 pub const VALID_PERMISSION_POLICIES: &[&str] = &[
     "ask_all",
@@ -83,43 +133,274 @@ pub const VALID_PERMISSION_POLICIES: &[&str] = &[
     "auto_all",
 ];
 
-pub(super) fn is_sensitive_text(text: &str) -> bool {
-    let re = Regex::new(r#"(?i)(?:^|[\\/'"\s])(?:runs[\\/]|runtime\.db\b|local\.overrides\.json\b)"#)
-        .expect("valid sensitive regex");
-    re.is_match(text)
+/// Caps `permission_policy` when `supervision_mode == "triage"` so read-only sessions
+/// can never silently inherit or escalate to `auto_workspace_edit` or `auto_all`.
+pub fn cap_permission_for_supervision_mode(supervision_mode: &str, policy: &str) -> String {
+    if supervision_mode.trim().eq_ignore_ascii_case("triage")
+        && matches!(policy, "auto_workspace_edit" | "auto_all")
+    {
+        return "auto_safe_all".to_string();
+    }
+    policy.to_string()
+}
+
+/// Fail-closed gate for `supervision_mode == "triage"`: only explicitly read-only
+/// workflow tools and safe ACP read/search/fetch/think kinds are allowed; any file
+/// write, edit, delete, move, command execution, or unclassified tool is denied.
+pub fn is_triage_readonly_tool_allowed(
+    tool_title: &str,
+    tool_kind: &str,
+    is_safe_wf_read: bool,
+) -> bool {
+    if let Some(wf_tool) = normalize_wf_tool_name(tool_title) {
+        return TRIAGE_ALLOWED_WF_TOOLS.contains(&wf_tool);
+    }
+    if is_safe_wf_read {
+        return true;
+    }
+    let kind_low = tool_kind.trim().to_ascii_lowercase();
+    SAFE_ACP_TRIAGE_KINDS.contains(&kind_low.as_str())
+}
+
+fn is_worktree_boundary_char(c: char) -> bool {
+    c == '/'
+        || c == '\\'
+        || c.is_whitespace()
+        || matches!(
+            c,
+            '\'' | '"' | '`' | ';' | '|' | '&' | ')' | ']' | '}' | ','
+        )
+}
+
+fn find_enclosing_quote_on_line(prefix: &str) -> Option<char> {
+    let mut open_quote: Option<char> = None;
+    for ch in prefix.chars() {
+        if let Some(q) = open_quote {
+            if ch == q {
+                open_quote = None;
+            }
+        } else if ch == '"' || ch == '\'' {
+            open_quote = Some(ch);
+        }
+    }
+    open_quote
+}
+
+/// Returns `true` if `text` contains ANY `runs/` or `runs\` reference that is NOT a clean,
+/// non-traversing `runs/worktrees` path.
+///
+/// Every occurrence of `runs[/\\]` is checked independently:
+/// - Must be followed immediately by `worktrees` (case-insensitive) and a clean boundary
+///   (so `runs/worktrees_evil/...`, `runs/logs/`, `runs/memory.db`, `runs/worktrees/a/runs/x`
+///   all return `true`).
+/// - Tracks enclosing quotes on the same line so Windows paths containing spaces inside quotes
+///   (e.g. `"C:\Users\...\Orlo\runs\worktrees\my proj\..\secret"`) are scanned through
+///   their closing quote.
+/// - Splits the remaining path tail on `'/' | '\\'` and rejects any segment equal to `".."`
+///   while still permitting separate git arguments like `diff main..HEAD`.
+pub(crate) fn has_disallowed_runs_reference(text: &str) -> bool {
+    static RUNS_DIR_RE: OnceLock<Regex> = OnceLock::new();
+    let runs_re = RUNS_DIR_RE.get_or_init(|| {
+        Regex::new(r#"(?i)(?:^|[\\/'"\s=:,(\[{`;&|])runs[\\/]"#).expect("valid runs dir regex")
+    });
+
+    for m in runs_re.find_iter(text) {
+        let after_runs = &text[m.end()..];
+        let starts_with_worktrees = after_runs
+            .as_bytes()
+            .get(..9)
+            .map(|b| b.eq_ignore_ascii_case(b"worktrees"))
+            .unwrap_or(false);
+        if !starts_with_worktrees {
+            return true;
+        }
+        let after_wt = &after_runs[9..];
+        if let Some(next_ch) = after_wt.chars().next() {
+            if !is_worktree_boundary_char(next_ch) {
+                return true;
+            }
+        }
+
+        // `m.as_str()` always ends with the 5 ASCII bytes `runs/` or `runs\`
+        let runs_start = m.end() - 5;
+        let line_start = text[..runs_start]
+            .rfind(|c| c == '\n' || c == '\r')
+            .map(|idx| idx + 1)
+            .unwrap_or(0);
+        let open_quote = find_enclosing_quote_on_line(&text[line_start..runs_start]);
+
+        let mut cur_quote = open_quote;
+        let mut normalized_tail = String::new();
+        for ch in after_wt.chars() {
+            if let Some(q) = cur_quote {
+                if ch == '\n' || ch == '\r' {
+                    break;
+                }
+                if ch == q {
+                    cur_quote = None;
+                } else {
+                    normalized_tail.push(ch);
+                }
+            } else if ch == '"' || ch == '\'' {
+                cur_quote = Some(ch);
+            } else if ch.is_whitespace()
+                || matches!(
+                    ch,
+                    ';' | '|' | '&' | ')' | ']' | '}' | ',' | '`' | '\n' | '\r'
+                )
+            {
+                break;
+            } else {
+                normalized_tail.push(ch);
+            }
+        }
+
+        if normalized_tail
+            .split(|c| c == '/' || c == '\\')
+            .any(|seg| seg.trim() == "..")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+pub(crate) fn is_sensitive_text(text: &str) -> bool {
+    static SENSITIVE_FILE_RE: OnceLock<Regex> = OnceLock::new();
+    let file_re = SENSITIVE_FILE_RE.get_or_init(|| {
+        Regex::new(r#"(?i)(?:^|[\\/'"\s=:,(\[{`;&|$%])(?:runtime\.db\b|local\.overrides\.json\b|ORLO_API_TOKEN\b|ORLO_BROWSER_TOKEN\b)"#)
+            .expect("valid sensitive file regex")
+    });
+    if file_re.is_match(text) {
+        return true;
+    }
+    has_disallowed_runs_reference(text)
+}
+
+fn is_trusted_builtin_mcp_server_prefix(prefix: &str) -> bool {
+    matches!(
+        prefix.trim().to_ascii_lowercase().as_str(),
+        "orlo-runtime" | "mcp__orlo-runtime" | "mcp_orlo-runtime" | "mcp"
+    )
 }
 
 pub fn normalize_wf_tool_name(title: &str) -> Option<&'static str> {
-    let t = title.trim();
-    if t.is_empty() {
+    if title.contains("&&")
+        || title.contains("||")
+        || title.contains("$(")
+        || title
+            .chars()
+            .any(|c| matches!(c, ';' | '|' | '`' | '>' | '<' | '\n' | '\r' | '#'))
+    {
         return None;
     }
+    let bare = extract_bare_mcp_tool_name(title).trim();
+    if bare.is_empty() {
+        return None;
+    }
+    let token = match bare.find(|c: char| c.is_whitespace() || c == '(') {
+        Some(idx) => {
+            let tail = bare[idx..].trim_start();
+            if tail.is_empty() || tail.starts_with('(') {
+                &bare[..idx]
+            } else {
+                // Reject space-separated shell arguments (e.g. `bash cat runs/runtime.db`)
+                return None;
+            }
+        }
+        None => bare,
+    }
+    .trim_matches(|c: char| matches!(c, '`' | '\'' | '"' | ',' | ';'));
+    if token.is_empty() {
+        return None;
+    }
+    let token_low = token.to_ascii_lowercase();
     for &name in ALL_WF_TOOLS {
-        if t == name
-            || t.ends_with(&format!("__{}", name))
-            || t.ends_with(&format!("/{}", name))
-            || t.ends_with(&format!(":{}", name))
-        {
+        if token_low == name {
             return Some(name);
+        }
+        for sep in ["__", "/", ":", ".", "_"] {
+            if let Some(prefix) = token_low
+                .strip_suffix(name)
+                .and_then(|rest| rest.strip_suffix(sep))
+            {
+                if is_trusted_builtin_mcp_server_prefix(prefix) {
+                    return Some(name);
+                }
+            }
         }
     }
     None
 }
 
-/// Infers effective tool kind when an ACP harness omits `kind` or passes generic `"other"`.
-/// Strictly read-only file/search/git inspection tools map to `"read"`; workspace file-edit
-/// tools map to `"edit"`; everything else stays `"other"` or `"execute"` so dangerous shell
-/// operations are never auto-approved.
+/// Infers effective tool kind when an ACP harness omits `kind`, passes generic `"other"`,
+/// or tags MCP tool calls with generic `"execute"` (as real `agy-acp` / ACP harnesses do).
+/// Built-in `orlo-runtime` (`orlo_*`) tools are mapped deterministically first, and explicit
+/// MCP read/edit tools (`"MCP Tool ..."` / `"mcp_..."`) are classified accurately without ever
+/// downgrading real shell execution commands (`run_command`, `bash`, `pwsh`, `orlo_run_checks`, etc.).
 pub fn infer_effective_tool_kind(raw_kind: &str, tool_title: &str) -> String {
     let k = raw_kind.trim().to_ascii_lowercase();
-    if !k.is_empty() && k != "other" && k != "unknown" && k != "tool" {
+    let has_shell_meta = tool_title.contains("&&")
+        || tool_title.contains("||")
+        || tool_title.contains("$(")
+        || tool_title
+            .chars()
+            .any(|c| matches!(c, ';' | '|' | '`' | '>' | '<' | '\n' | '\r'));
+    // Never downgrade chained/piped/redirected shell commands from `execute`
+    if k == "execute" && has_shell_meta {
+        return "execute".to_string();
+    }
+    if let Some(wf_tool) = normalize_wf_tool_name(tool_title) {
+        if SAFE_WF_READ_TOOLS.contains(&wf_tool) {
+            return "read".to_string();
+        }
+        if matches!(wf_tool, "orlo_batch_edit" | "orlo_browser_open" | "orlo_browser_act") {
+            return "edit".to_string();
+        }
+        if matches!(
+            wf_tool,
+            "orlo_run_checks" | "orlo_code_exec" | "orlo_bg_run" | "orlo_browser_eval"
+        ) {
+            return "execute".to_string();
+        }
+    }
+    let trimmed_title = tool_title.trim();
+    let title_low = trimmed_title.to_ascii_lowercase();
+    let after_verb = trimmed_title
+        .split_once(char::is_whitespace)
+        .and_then(|(head, rest)| {
+            if matches!(
+                head.to_ascii_lowercase().as_str(),
+                "run" | "call" | "invoke" | "use"
+            ) {
+                let r = rest.trim();
+                if !r.is_empty() {
+                    return Some(r);
+                }
+            }
+            None
+        })
+        .unwrap_or(trimmed_title);
+    let after_verb_low = after_verb.to_ascii_lowercase();
+    let is_explicit_mcp_title = title_low.starts_with("mcp tool ")
+        || title_low.starts_with("mcp tool:")
+        || after_verb_low.starts_with("mcp tool ")
+        || after_verb_low.starts_with("mcp tool:")
+        || after_verb_low.starts_with("mcp_")
+        || after_verb_low.starts_with("mcp__");
+    let allow_override = k.is_empty()
+        || matches!(k.as_str(), "other" | "unknown" | "tool")
+        || (k == "execute" && is_explicit_mcp_title);
+    if !allow_override {
         return k;
     }
-    let low = tool_title.trim().to_ascii_lowercase();
+    let bare = extract_bare_mcp_tool_name(tool_title);
+    let low = bare.to_ascii_lowercase();
     let first_tok = low
-        .split(|c: char| c.is_whitespace() || c == '(' || c == ':')
+        .split(|c: char| c.is_whitespace() || c == '(')
         .next()
-        .unwrap_or("");
+        .unwrap_or("")
+        .trim_matches(|c: char| matches!(c, '`' | '\'' | '"' | ',' | ';'));
     let tail_tok = first_tok
         .rsplit(|c: char| c == '/' || c == ':' || c == '.')
         .next()
@@ -129,14 +410,65 @@ pub fn infer_effective_tool_kind(raw_kind: &str, tool_title: &str) -> String {
         .next()
         .unwrap_or(tail_tok);
 
+    const DELETE_TOKENS: &[&str] = &["delete", "delete_file", "remove_file", "rm", "unlink"];
+    if DELETE_TOKENS.contains(&tail_tok) {
+        return "delete".to_string();
+    }
+    const MOVE_TOKENS: &[&str] = &["move_file", "rename_file", "mv"];
+    if MOVE_TOKENS.contains(&tail_tok) {
+        return "move".to_string();
+    }
+    const EXEC_TOKENS: &[&str] = &[
+        "orlo_run_checks", "orlo_code_exec", "orlo_bg_run", "run_command", "run_checks", "fast_run_checks",
+        "bash", "sh", "zsh", "shell", "terminal", "exec", "exec_cmd", "execute",
+        "powershell", "pwsh", "cmd",
+    ];
+    if EXEC_TOKENS.contains(&tail_tok)
+        || tail_tok.ends_with("_run_checks")
+        || tail_tok.ends_with("_run_command")
+        || tail_tok.ends_with("_exec")
+        || tail_tok.ends_with("_shell")
+        || tail_tok.ends_with("_bash")
+    {
+        return "execute".to_string();
+    }
+    const EDIT_TOKENS: &[&str] = &[
+        "edit", "edit_file", "write", "write_file", "write_to_file",
+        "replace_file_content", "multi_replace_file_content", "replace_file",
+        "apply_patch", "apply_edits", "fast_apply_edits", "patch_file",
+        "create_file", "orlo_batch_edit",
+    ];
+    if EDIT_TOKENS.contains(&tail_tok)
+        || tail_tok.ends_with("_apply_edits")
+        || tail_tok.ends_with("_edit_file")
+        || tail_tok.ends_with("_write_file")
+        || low.starts_with("edit ")
+        || low.starts_with("write_file ")
+    {
+        return "edit".to_string();
+    }
     const READ_TOKENS: &[&str] = &[
         "read", "read_file", "view_file", "view_file_outline", "view_code_item",
-        "list_dir", "ls", "find_by_name", "glob", "grep", "grep_search",
-        "search", "batch_search", "quick_outline", "read_slices", "fetch",
+        "file_outline", "view_outline", "list_dir", "list_files", "ls",
+        "find_by_name", "glob", "grep", "grep_search", "search", "search_files",
+        "search_code", "batch_search", "fast_batch_search", "quick_outline",
+        "fast_quick_outline", "read_slices", "fast_read_slices", "fetch",
+        "read_url_content", "search_web", "web_search", "search_docs", "get_doc",
+        "gemini_search_docs", "gemini_get_doc", "read_resource", "list_resources",
         "git_status", "git_diff", "git_log", "stat",
         "orlo_batch_search", "orlo_batch_read",
     ];
     if READ_TOKENS.contains(&tail_tok)
+        || tail_tok.ends_with("_batch_search")
+        || tail_tok.ends_with("_quick_outline")
+        || tail_tok.ends_with("_read_slices")
+        || tail_tok.ends_with("_search_docs")
+        || tail_tok.ends_with("_get_doc")
+        || tail_tok.ends_with("_read_file")
+        || tail_tok.ends_with("_view_file")
+        || tail_tok.ends_with("_list_dir")
+        || tail_tok.ends_with("_grep_search")
+        || tail_tok.ends_with("_find_by_name")
         || low.starts_with("read_file ")
         || low.starts_with("view_file ")
         || low.starts_with("grep ")
@@ -145,17 +477,6 @@ pub fn infer_effective_tool_kind(raw_kind: &str, tool_title: &str) -> String {
         || low.starts_with("git log")
     {
         return "read".to_string();
-    }
-    const EDIT_TOKENS: &[&str] = &[
-        "edit", "edit_file", "write", "write_file", "write_to_file",
-        "replace_file_content", "multi_replace_file_content", "apply_patch",
-        "apply_edits", "create_file", "orlo_batch_edit",
-    ];
-    if EDIT_TOKENS.contains(&tail_tok) || low.starts_with("edit ") || low.starts_with("write_file ") {
-        return "edit".to_string();
-    }
-    if tail_tok == "orlo_run_checks" || tail_tok == "orlo_code_exec" {
-        return "execute".to_string();
     }
     if k.is_empty() {
         "other".to_string()
@@ -166,40 +487,70 @@ pub fn infer_effective_tool_kind(raw_kind: &str, tool_title: &str) -> String {
 
 /// Stable session-level signature for `allow_always` / `reject_always` caching and storm detection.
 pub fn permission_approval_key(effective_kind: &str, tool_title: &str) -> String {
-    let low = tool_title.trim().to_ascii_lowercase();
-    let head = low
-        .split(|c: char| c.is_whitespace() || c == '(' || c == ':')
+    let bare_low = extract_bare_mcp_tool_name(tool_title).to_ascii_lowercase();
+    let head = bare_low
+        .split(|c: char| c.is_whitespace() || c == '(')
         .next()
-        .unwrap_or("tool");
+        .unwrap_or("tool")
+        .trim_matches(|c: char| matches!(c, '`' | '\'' | '"' | ',' | ';'));
+    let head = if head.is_empty() { "tool" } else { head };
     format!("{}:{}", effective_kind.trim().to_ascii_lowercase(), head)
 }
 
 pub(super) fn extract_candidate_paths(raw_input: &Value) -> Vec<String> {
+    const PATH_KEYS: &[&str] = &[
+        "path",
+        "file_path",
+        "filePath",
+        "target_file",
+        "TargetFile",
+        "file",
+        "AbsolutePath",
+        "Path",
+        "cwd",
+        "Cwd",
+        "DirectoryPath",
+        "SearchPath",
+        "SearchDirectory",
+        "dir",
+        "directory",
+        "old_path",
+        "new_path",
+    ];
     let mut paths = Vec::new();
     if let Some(obj) = raw_input.as_object() {
-        for key in ["path", "file_path", "target_file", "file", "AbsolutePath", "Path", "cwd"] {
-            if let Some(s) = obj.get(key).and_then(|v| v.as_str()).map(str::trim) {
+        for key in PATH_KEYS {
+            if let Some(s) = obj.get(*key).and_then(|v| v.as_str()).map(str::trim) {
                 if !s.is_empty() {
                     paths.push(s.to_string());
                 }
             }
         }
-        // Also inspect batched workspace arrays (`files`, `paths`, `edits`, `queries`, `commands`)
-        if let Some(arr) = obj.get("paths").and_then(|v| v.as_array()) {
-            for item in arr {
-                if let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
-                    paths.push(s.to_string());
-                }
-            }
-        }
-        for list_key in ["files", "edits", "queries", "commands"] {
+        // String-or-object path arrays (`paths`, `files`)
+        for list_key in ["paths", "files"] {
             if let Some(arr) = obj.get(list_key).and_then(|v| v.as_array()) {
                 for item in arr {
                     if let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
                         paths.push(s.to_string());
                     } else if let Some(sub) = item.as_object() {
-                        for k in ["path", "cwd"] {
-                            if let Some(s) = sub.get(k).and_then(|v| v.as_str()).map(str::trim) {
+                        for k in PATH_KEYS {
+                            if let Some(s) = sub.get(*k).and_then(|v| v.as_str()).map(str::trim) {
+                                if !s.is_empty() {
+                                    paths.push(s.to_string());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Structured object arrays with nested path/cwd fields (never treat search query strings or shell strings as paths)
+        for list_key in ["edits", "queries", "commands", "slices"] {
+            if let Some(arr) = obj.get(list_key).and_then(|v| v.as_array()) {
+                for item in arr {
+                    if let Some(sub) = item.as_object() {
+                        for k in PATH_KEYS {
+                            if let Some(s) = sub.get(*k).and_then(|v| v.as_str()).map(str::trim) {
                                 if !s.is_empty() {
                                     paths.push(s.to_string());
                                 }
@@ -211,6 +562,62 @@ pub(super) fn extract_candidate_paths(raw_input: &Value) -> Vec<String> {
         }
     }
     paths
+}
+
+pub(super) fn extract_candidate_commands(raw_input: &Value) -> Vec<String> {
+    const CMD_KEYS: &[&str] = &["CommandLine", "command", "cmd", "Command", "script", "Script"];
+    let mut cmds = Vec::new();
+    if let Some(obj) = raw_input.as_object() {
+        let mut has_top_cmd = false;
+        for key in CMD_KEYS {
+            if let Some(s) = obj.get(*key).and_then(|v| v.as_str()).map(str::trim) {
+                if !s.is_empty() {
+                    has_top_cmd = true;
+                    cmds.push(s.to_string());
+                }
+            }
+        }
+        if has_top_cmd {
+            for arg_key in ["args", "arguments"] {
+                if let Some(arr) = obj.get(arg_key).and_then(|v| v.as_array()) {
+                    for item in arr {
+                        if let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                            cmds.push(s.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(arr) = obj.get("commands").and_then(|v| v.as_array()) {
+            for item in arr {
+                if let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    cmds.push(s.to_string());
+                } else if let Some(sub) = item.as_object() {
+                    let mut has_sub_cmd = false;
+                    for k in CMD_KEYS {
+                        if let Some(s) = sub.get(*k).and_then(|v| v.as_str()).map(str::trim) {
+                            if !s.is_empty() {
+                                has_sub_cmd = true;
+                                cmds.push(s.to_string());
+                            }
+                        }
+                    }
+                    if has_sub_cmd {
+                        for arg_key in ["args", "arguments"] {
+                            if let Some(args_arr) = sub.get(arg_key).and_then(|v| v.as_array()) {
+                                for a in args_arr {
+                                    if let Some(s) = a.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                                        cmds.push(s.to_string());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    cmds
 }
 
 pub(super) fn path_escapes_workspace(cwd: &str, candidate: &str) -> bool {
@@ -267,26 +674,60 @@ pub fn assess_permission_privacy_for_policy(
     let wf_tool_opt = normalize_wf_tool_name(tool_title);
     let is_workspace_wf_tool = matches!(
         wf_tool_opt,
-        Some("orlo_batch_search" | "orlo_batch_read" | "orlo_batch_edit" | "orlo_run_checks")
+        Some(
+            "orlo_batch_search"
+                | "orlo_batch_read"
+                | "orlo_batch_edit"
+                | "orlo_run_checks"
+                | "orlo_bg_run"
+                | "orlo_code_exec"
+                | "orlo_browser_eval"
+        )
     );
-    if let Some(wf_tool) = wf_tool_opt {
-        if !is_workspace_wf_tool {
-            return (SAFE_WF_READ_TOOLS.contains(&wf_tool), None);
-        }
-    }
-    let serialized = match raw_input {
-        Value::String(s) => s.clone(),
-        other => serde_json::to_string(other).unwrap_or_default(),
-    };
-    if is_sensitive_text(tool_title) || is_sensitive_text(&serialized) {
+    let candidate_paths = extract_candidate_paths(raw_input);
+    let code_exec_hit = wf_tool_opt == Some("orlo_code_exec")
+        && raw_input
+            .get("code")
+            .and_then(|v| v.as_str())
+            .map(is_sensitive_text)
+            .unwrap_or(false);
+    let sensitive_hit = is_sensitive_text(tool_title)
+        || code_exec_hit
+        || match raw_input {
+            Value::String(s) => is_sensitive_text(s),
+            Value::Object(_) => {
+                candidate_paths.iter().any(|p| is_sensitive_text(p))
+                    || extract_candidate_commands(raw_input)
+                        .iter()
+                        .any(|c| is_sensitive_text(c))
+            }
+            _ => false,
+        };
+    if sensitive_hit {
         return (
             false,
             Some("隐私模式提醒：该操作试图访问本地敏感运行目录或配置文件（runs/、runtime.db、local.overrides.json），请核实后再决定。".to_string()),
         );
     }
+    if let Some(wf_tool) = wf_tool_opt {
+        if !is_workspace_wf_tool {
+            // `orlo_browser_tabs` is only a safe read for `action=list` / `show`; `switch`/`close`/
+            // `switch_space`/`hide` mutate the user's browser and must go through approval.
+            if wf_tool == "orlo_browser_tabs" {
+                let action = raw_input
+                    .get("action")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("list")
+                    .trim()
+                    .to_ascii_lowercase();
+                return (action.is_empty() || action == "list" || action == "show", None);
+            }
+            return (SAFE_WF_READ_TOOLS.contains(&wf_tool), None);
+        }
+    }
     if policy != "auto_all" {
-        for cand in extract_candidate_paths(raw_input) {
-            if path_escapes_workspace(cwd, &cand) {
+        for cand in &candidate_paths {
+            if path_escapes_workspace(cwd, cand) {
                 return (
                     false,
                     Some(format!(
@@ -301,6 +742,59 @@ pub fn assess_permission_privacy_for_policy(
         .map(|t| SAFE_WF_READ_TOOLS.contains(&t))
         .unwrap_or(false);
     (is_safe_read, None)
+}
+
+/// Selects the best ACP permission option ID for auto-approval.
+/// Prefers canonical `allow_once` / `allow_always` kinds, then falls back to generic
+/// MCP approval kinds (`allow`, `approve`, `allow_session`) or `optionId` starting with
+/// `allow` / `approve` (case-insensitive, excluding any `reject` / `deny` option).
+pub fn select_allow_option_id(options: &[Value]) -> Option<String> {
+    let opt_id_of = |o: &Value| -> Option<String> {
+        o.get("optionId")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+    };
+    if let Some(id) = options.iter().find_map(|o| {
+        let k = o
+            .get("kind")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        if k == "allow_once" || k == "allow_always" {
+            opt_id_of(o)
+        } else {
+            None
+        }
+    }) {
+        return Some(id);
+    }
+    options.iter().find_map(|o| {
+        let oid = opt_id_of(o)?;
+        let k_low = o
+            .get("kind")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        let id_low = oid.to_ascii_lowercase();
+        if k_low.contains("reject")
+            || k_low.contains("deny")
+            || id_low.contains("reject")
+            || id_low.contains("deny")
+        {
+            return None;
+        }
+        let kind_ok = matches!(k_low.as_str(), "allow" | "approve" | "allow_session");
+        let id_ok = id_low.starts_with("allow") || id_low.starts_with("approve");
+        if kind_ok || id_ok {
+            Some(oid)
+        } else {
+            None
+        }
+    })
 }
 
 pub fn should_auto_approve(
@@ -502,23 +996,46 @@ pub(super) fn extract_permission_target_preview(tool_title: &str, raw_input: &Va
         && !low.starts_with("call ")
         && !low.starts_with("invoke ")
         && !low.starts_with("use ")
+        && !low.starts_with("mcp tool ")
+        && !low.starts_with("mcp tool:")
     {
         return Some(trimmed.to_string());
     }
     None
 }
 
-fn strip_tool_invocation_prefix(raw: &str) -> &str {
-    let trimmed = raw.trim();
-    for prefix in ["Run ", "run ", "Call ", "call ", "Invoke ", "invoke ", "Use ", "use "] {
-        if let Some(rest) = trimmed.strip_prefix(prefix) {
-            let r = rest.trim();
-            if !r.is_empty() {
-                return r;
+/// Strips common ACP/MCP invocation wrappers such as `"MCP Tool "`, `"Run "`, `"Call "`,
+/// `"Invoke "`, and `"Use "` (case-insensitive, repeatable for stacked prefixes).
+pub(super) fn extract_bare_mcp_tool_name(raw: &str) -> &str {
+    let mut cur = raw.trim();
+    loop {
+        let low = cur.to_ascii_lowercase();
+        let next = if low.starts_with("mcp tool ") {
+            Some(cur["mcp tool ".len()..].trim())
+        } else if low.starts_with("mcp tool:") {
+            Some(cur["mcp tool:".len()..].trim())
+        } else if let Some((head, rest)) = cur.split_once(char::is_whitespace) {
+            if matches!(
+                head.to_ascii_lowercase().as_str(),
+                "run" | "call" | "invoke" | "use"
+            ) {
+                Some(rest.trim())
+            } else {
+                None
             }
+        } else {
+            None
+        };
+        match next {
+            Some(r) if !r.is_empty() && r.len() < cur.len() => cur = r,
+            _ => break,
         }
     }
-    trimmed
+    cur
+}
+
+fn strip_tool_invocation_prefix(raw: &str) -> &str {
+    extract_bare_mcp_tool_name(raw)
 }
 
 fn human_tool_display_name(tool_title: &str) -> String {
@@ -539,7 +1056,9 @@ fn infer_mcp_or_tool_purpose_zh(
 ) -> Option<(Option<String>, String)> {
     let bare = strip_tool_invocation_prefix(tool_title);
     let low = bare.to_ascii_lowercase();
-    let is_mcp = low.starts_with("mcp_") || low.contains("mcp");
+    let is_mcp = tool_title.to_ascii_lowercase().contains("mcp")
+        || low.starts_with("mcp_")
+        || low.contains("mcp");
     let obj = raw_input.as_object();
     let short_target = target_preview
         .map(short_path_tail)
@@ -1071,7 +1590,9 @@ fn infer_mcp_or_tool_purpose_en(
 ) -> Option<(Option<String>, String)> {
     let bare = strip_tool_invocation_prefix(tool_title);
     let low = bare.to_ascii_lowercase();
-    let is_mcp = low.starts_with("mcp_") || low.contains("mcp");
+    let is_mcp = tool_title.to_ascii_lowercase().contains("mcp")
+        || low.starts_with("mcp_")
+        || low.contains("mcp");
     let obj = raw_input.as_object();
     let short_target = target_preview.map(short_path_tail).unwrap_or_default();
 
@@ -1497,7 +2018,11 @@ impl SupervisorManager {
             return Err("Path escapes session workspace cwd".to_string());
         }
         let norm = norm_slash(&canon);
-        if is_sensitive_text(&norm) || is_sensitive_text(raw_path) {
+        let rel_norm = canon
+            .strip_prefix(&base)
+            .map(norm_slash)
+            .unwrap_or_default();
+        if is_sensitive_text(&norm) || is_sensitive_text(raw_path) || is_sensitive_text(&rel_norm) {
             crate::privacy::record_privacy_block(
                 &self.data_dir,
                 "文件沙箱",
@@ -1778,18 +2303,7 @@ impl SupervisorManager {
                 .collect();
             for qk in queued_keys {
                 if let Some(mut qp) = st.pending_permissions.remove(&qk) {
-                    let q_oid = qp
-                        .public
-                        .options
-                        .iter()
-                        .find_map(|o| {
-                            let k = o.get("kind").and_then(|v| v.as_str()).unwrap_or("");
-                            if k == "allow_once" || k == "allow_always" {
-                                o.get("optionId").and_then(|v| v.as_str()).map(String::from)
-                            } else {
-                                None
-                            }
-                        })
+                    let q_oid = select_allow_option_id(&qp.public.options)
                         .unwrap_or_else(|| decision_label.clone());
                     if let Some(qtx) = qp.tx.take() {
                         let _ = qtx.send(json!({ "outcome": { "outcome": "selected", "optionId": q_oid } }));
@@ -1828,6 +2342,54 @@ impl SupervisorManager {
         Ok(Self::serialize_session(&st.record, Some(&live), Some(&st)))
     }
 
+    async fn propagate_policy_to_children(&self, parent_session_id: &str, parent_policy: &str) {
+        let descendants: Vec<String> = {
+            let pc = self.parent_children.lock().await;
+            let mut out = Vec::new();
+            let mut visited = HashSet::new();
+            visited.insert(parent_session_id.to_string());
+            let mut queue = VecDeque::new();
+            queue.push_back(parent_session_id.to_string());
+            while let Some(cur) = queue.pop_front() {
+                if let Some(children) = pc.get(&cur) {
+                    for child in children {
+                        if visited.insert(child.clone()) {
+                            out.push(child.clone());
+                            queue.push_back(child.clone());
+                        }
+                    }
+                }
+            }
+            out
+        };
+
+        for child_sid in descendants {
+            let child_live_opt = self.live.lock().await.get(&child_sid).cloned();
+            if let Some(child_live) = child_live_opt {
+                let mut cst = child_live.state.lock().await;
+                let eff_child =
+                    cap_permission_for_supervision_mode(&cst.record.supervision_mode, parent_policy);
+                if cst.record.permission_policy != eff_child {
+                    cst.record.permission_policy = eff_child.clone();
+                    let _ = store::save_supervisor_session(&self.data_dir, &mut cst.record);
+                    let _ = child_live.stream_tx.send(json!({
+                        "type": "policy",
+                        "permission_policy": eff_child,
+                    }));
+                }
+            } else if let Ok(Some(mut crec)) =
+                store::get_supervisor_session(&self.data_dir, &child_sid)
+            {
+                let eff_child =
+                    cap_permission_for_supervision_mode(&crec.supervision_mode, parent_policy);
+                if crec.permission_policy != eff_child {
+                    crec.permission_policy = eff_child;
+                    let _ = store::save_supervisor_session(&self.data_dir, &mut crec);
+                }
+            }
+        }
+    }
+
     pub async fn update_permission_policy(
         &self,
         session_id: &str,
@@ -1841,14 +2403,25 @@ impl SupervisorManager {
         }
         let live_opt = self.live.lock().await.get(session_id).cloned();
         if let Some(live) = live_opt {
-            let mut st = live.state.lock().await;
-            st.record.permission_policy = policy.to_string();
-            let _ = store::save_supervisor_session(&self.data_dir, &mut st.record);
-            let _ = live.stream_tx.send(json!({
-                "type": "policy",
-                "permission_policy": policy,
-            }));
-            return Ok(Self::serialize_session(&st.record, Some(&live), Some(&st)));
+            let serialized = {
+                let mut st = live.state.lock().await;
+                if st.record.supervision_mode.eq_ignore_ascii_case("triage")
+                    && matches!(policy, "auto_workspace_edit" | "auto_all")
+                {
+                    return Err(SupervisorError::bad_request(
+                        "只读 triage 模式禁止提升至写入或完全放行权限策略（最高允许 auto_safe_all）",
+                    ));
+                }
+                st.record.permission_policy = policy.to_string();
+                let _ = store::save_supervisor_session(&self.data_dir, &mut st.record);
+                let _ = live.stream_tx.send(json!({
+                    "type": "policy",
+                    "permission_policy": policy,
+                }));
+                Self::serialize_session(&st.record, Some(&live), Some(&st))
+            };
+            self.propagate_policy_to_children(session_id, policy).await;
+            return Ok(serialized);
         }
         let Some(mut rec) = store::get_supervisor_session(&self.data_dir, session_id)
             .map_err(SupervisorError::internal)?
@@ -1858,9 +2431,17 @@ impl SupervisorManager {
                 session_id
             )));
         };
+        if rec.supervision_mode.eq_ignore_ascii_case("triage")
+            && matches!(policy, "auto_workspace_edit" | "auto_all")
+        {
+            return Err(SupervisorError::bad_request(
+                "只读 triage 模式禁止提升至写入或完全放行权限策略（最高允许 auto_safe_all）",
+            ));
+        }
         rec.permission_policy = policy.to_string();
         store::save_supervisor_session(&self.data_dir, &mut rec)
             .map_err(SupervisorError::internal)?;
+        self.propagate_policy_to_children(session_id, policy).await;
         Ok(Self::serialize_session(&rec, None, None))
     }
 

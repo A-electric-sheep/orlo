@@ -18,7 +18,7 @@ pub(super) fn format_static_session_preamble(
     cwd_norm: &str,
     worktree_path: Option<&str>,
 ) -> String {
-    if is_en {
+    let mut base = if is_en {
         if has_workspace_binding {
             format!(
                 "You are running inside Personal AI Workbench (scope=`{}`).\nWorking directory: `{}`{}.\nYou may use the mounted orlo-runtime MCP to search knowledge, read/update local memory, run or inspect deterministic workflows, or submit evolution proposals, but you must never bypass L2 human approval gates.\nWhen calling any tool (shell commands, file edits, or MCP tools): if parameters include toolSummary / purpose / description, write a brief plain-English explanation of your intent (10–25 words; do not echo the raw tool name), and state your goal concisely before risky actions.",
@@ -48,7 +48,15 @@ pub(super) fn format_static_session_preamble(
             "你正在 Personal AI Workbench 中运行（scope=`{}`）。\n当前为无项目自由对话模式（未绑定特定代码仓库，请直接围绕操作员问题回答，切勿默认假定操作员在询问工作台本身源码）。\n你可通过挂载的 orlo-runtime MCP 查询知识库、检索或更新本地记忆库、启动/检查确定性工作流，但不得绕过 L2 人工门禁。\n调用任何工具（含终端命令、文件编辑及 MCP 工具）时：若参数支持 toolSummary / purpose / description，请务必用一句简短自然的中文人话说明想做什么（15–30字，勿填英文或复读工具名）；执行命令或修改文件前也先用一句简短中文说明意图。",
             scope_kind
         )
+    };
+    if scope_kind == "thread" {
+        if is_en {
+            base.push_str("\n\n[Built-In Browser Automation]\nThe desktop built-in browser expands automatically with a visible AI cursor whenever navigated or acted upon (pass reveal=false for silent background loading/offscreen screenshots). For multi-step or high-frequency clicking/browsing, prefer delegating to a fast Flash low-thinking browser sub-agent via `orlo_acp_delegate(role=\"browser\", async_mode=true, ...)` so browsing runs full-duplex in parallel; intervene anytime with `orlo_acp_steer(sub_session_id, mode=\"steer\"|\"queue\"|\"cancel\")` or take over directly. You may use either MCP `orlo_browser_*` tools (supporting batch `actions: [...]` + `snapshot_after: true`) or the direct CLI tool `orlo browser <open|snap|act|batch|shot|show|hide>`.");
+        } else {
+            base.push_str("\n\n【内置浏览器协同指南】\n桌面端内置浏览器会在打开/导航/操作时自动展开右侧分栏并显示 AI 可视化光标（后台静默预加载或离屏截图可传 reveal=false）。对于多步或高频点击浏览任务，建议优先派发独立极速浏览器子代理：`orlo_acp_delegate(role=\"browser\", async_mode=true, ...)`（默认自动选用各家 Flash/Fast 模型 + 最低思考档 + Warm 复用），实现全双工并行；主 Agent 可随时通过 `orlo_acp_steer(sub_session_id, mode=\"steer\"|\"queue\"|\"cancel\")` 实时干预或中止并亲自接管。浏览器操作既可走 MCP 口 `orlo_browser_*`（支持 `actions: [...]` 批量动作与 `snapshot_after: true`），也可直接走命令行工具口 `orlo browser <open|snap|act|batch|shot|show|hide>`。");
+        }
     }
+    base
 }
 
 #[cfg(test)]
@@ -62,15 +70,18 @@ use auto_title::{
 pub(crate) use auto_title::sanitize_generated_title;
 pub use permissions::{
     assess_permission_privacy, assess_permission_privacy_for_policy,
-    assess_permission_privacy_with_cwd, infer_effective_tool_kind, normalize_wf_tool_name,
-    permission_approval_key, should_auto_approve, ALL_WF_TOOLS, SAFE_ACP_EDIT_KINDS,
-    SAFE_ACP_READ_KINDS, SAFE_WF_READ_TOOLS, VALID_PERMISSION_POLICIES,
+    assess_permission_privacy_with_cwd, cap_permission_for_supervision_mode,
+    infer_effective_tool_kind, is_triage_readonly_tool_allowed, normalize_wf_tool_name,
+    permission_approval_key, select_allow_option_id, should_auto_approve, ALL_WF_TOOLS,
+    SAFE_ACP_EDIT_KINDS, SAFE_ACP_READ_KINDS, SAFE_ACP_TRIAGE_KINDS, SAFE_WF_READ_TOOLS,
+    TRIAGE_ALLOWED_WF_TOOLS, VALID_PERMISSION_POLICIES,
 };
 #[allow(unused_imports)]
 use permissions::{
     extract_recent_rationale_snippet, extract_tool_call_content_text, is_sensitive_text,
     path_escapes_workspace,
 };
+pub(crate) use permissions::has_disallowed_runs_reference;
 #[allow(unused_imports)]
 pub(crate) use permissions::{
     build_permission_purpose, build_permission_purpose_for_locale, PermissionPurposeInfo,
@@ -276,6 +287,7 @@ struct LiveSessionState {
     pub(super) context_preamble: String,
     pub(super) context_sent: bool,
     pub(super) thought_buf: String,
+    pub(super) thought_started_at: Option<String>,
     pub(super) msg_buf: String,
     pub(super) tool_calls: HashMap<String, Value>,
     pub(super) pending_permissions: HashMap<String, PendingPermissionEntry>,
@@ -313,9 +325,11 @@ pub struct SupervisorManager {
     data_dir: PathBuf,
     global_events_tx: broadcast::Sender<Value>,
     api_endpoint: Mutex<(String, String)>,
+    browser_tokens: Mutex<(String, String)>,
     pool: Mutex<HashMap<(String, String), Arc<PooledConnection>>>,
     pool_lock: Mutex<()>,
     live: Mutex<HashMap<String, Arc<LiveSession>>>,
+    parent_children: Mutex<HashMap<String, HashSet<String>>>,
     auto_track_runs: std::sync::Mutex<std::collections::HashSet<String>>,
     self_weak: Mutex<Weak<SupervisorManager>>,
     post_turn_hook: Mutex<Option<PostTurnHookCallback>>,
@@ -384,6 +398,156 @@ pub fn extract_model_option_from_config(config_options: &Value) -> Option<Value>
     Some(model_opt.clone())
 }
 
+fn collect_config_choices(opt: &Value) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let Some(choices) = opt.get("options").and_then(|v| v.as_array()) else {
+        return out;
+    };
+    let push_item = |item: &Value, dst: &mut Vec<(String, String)>| {
+        let Some(val) = item
+            .get("value")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return;
+        };
+        let label = item
+            .get("name")
+            .or_else(|| item.get("label"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .unwrap_or(val);
+        dst.push((val.to_string(), label.to_string()));
+    };
+    for choice in choices {
+        if let Some(sub_list) = choice.get("options").and_then(|v| v.as_array()) {
+            for sub in sub_list {
+                push_item(sub, &mut out);
+            }
+        } else {
+            push_item(choice, &mut out);
+        }
+    }
+    out
+}
+
+/// Selects the best vendor-neutral Flash/Fast model value from ACP `config_options`
+/// for high-frequency browser actions (returns `None` when no fast candidate exists).
+pub fn select_fast_flash_model_from_config(config_options: &Value) -> Option<String> {
+    let model_opt = extract_model_option_from_config(config_options)?;
+    let choices = collect_config_choices(&model_opt);
+    let mut best: Option<(i32, String)> = None;
+    for (val, label) in choices {
+        let hay = format!("{} {}", val, label).to_ascii_lowercase();
+        let tokens: Vec<&str> = hay
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .filter(|s| !s.is_empty())
+            .collect();
+        let has_tok = |t: &str| tokens.contains(&t);
+        let has_flash = hay.contains("flash");
+        let is_heavy = has_tok("opus")
+            || has_tok("pro")
+            || has_tok("reasoner")
+            || has_tok("deep")
+            || has_tok("ultra")
+            || has_tok("xhigh")
+            || has_tok("o1")
+            || has_tok("o3")
+            || has_tok("r1");
+        if !has_flash && is_heavy {
+            continue;
+        }
+        let score = if has_flash
+            && !has_tok("lite")
+            && !has_tok("thinking")
+            && !has_tok("8b")
+        {
+            100
+        } else if has_flash {
+            85
+        } else if has_tok("haiku")
+            || has_tok("mini")
+            || has_tok("turbo")
+            || has_tok("fast")
+            || has_tok("nano")
+            || has_tok("lite")
+        {
+            75
+        } else {
+            0
+        };
+        if score > 0 {
+            let replace = match &best {
+                Some((prev, _)) => score > *prev,
+                None => true,
+            };
+            if replace {
+                best = Some((score, val));
+            }
+        }
+    }
+    best.map(|(_, v)| v)
+}
+
+/// Selects the lowest-latency / minimal-thinking effort option `(config_id, value)`
+/// from ACP `config_options` when available.
+pub fn select_minimal_effort_from_config(config_options: &Value) -> Option<(String, String)> {
+    let opts = config_options.as_array()?;
+    const EFFORT_IDS: &[&str] = &[
+        "reasoning_effort",
+        "effort",
+        "thinking_level",
+        "thinking_budget",
+        "thinking",
+    ];
+    let eff_opt = opts.iter().find(|item| {
+        let id = item
+            .get("id")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        let cat = item
+            .get("category")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        EFFORT_IDS.contains(&id.as_str()) || cat == "thought_level" || EFFORT_IDS.contains(&cat.as_str())
+    })?;
+    let cid = eff_opt.get("id").and_then(|v| v.as_str())?.trim().to_string();
+    let choices = collect_config_choices(eff_opt);
+    let mut best: Option<(i32, String)> = None;
+    for (val, label) in choices {
+        let vl = val.trim().to_ascii_lowercase();
+        let ll = label.trim().to_ascii_lowercase();
+        let score = if vl == "minimal" || ll == "minimal" || ll.contains("minimal") {
+            100
+        } else if vl == "low" || ll == "low" {
+            95
+        } else if matches!(vl.as_str(), "none" | "off" | "disabled" | "0")
+            || matches!(ll.as_str(), "none" | "off" | "disabled")
+        {
+            85
+        } else if vl == "fast" || ll == "fast" {
+            80
+        } else {
+            0
+        };
+        if score > 0 {
+            let replace = match &best {
+                Some((prev, _)) => score > *prev,
+                None => true,
+            };
+            if replace {
+                best = Some((score, val));
+            }
+        }
+    }
+    best.map(|(_, v)| (cid, v))
+}
+
 fn truncate_activity_text(raw: &str, max_chars: usize) -> String {
     let clean = raw
         .lines()
@@ -407,9 +571,11 @@ impl SupervisorManager {
             data_dir,
             global_events_tx,
             api_endpoint: Mutex::new((String::new(), String::new())),
+            browser_tokens: Mutex::new((String::new(), String::new())),
             pool: Mutex::new(HashMap::new()),
             pool_lock: Mutex::new(()),
             live: Mutex::new(HashMap::new()),
+            parent_children: Mutex::new(HashMap::new()),
             auto_track_runs: std::sync::Mutex::new(std::collections::HashSet::new()),
             self_weak: Mutex::new(Weak::new()),
             post_turn_hook: Mutex::new(None),
@@ -427,6 +593,22 @@ impl SupervisorManager {
 
     pub fn bg_tasks(&self) -> Option<Arc<crate::background_tasks::BackgroundTaskManager>> {
         self.bg_tasks.get().cloned()
+    }
+
+    /// Links a delegated / SwarmBoard child sub-session to its parent session so
+    /// mid-session parent policy changes propagate cleanly (capped by child supervision_mode).
+    pub async fn register_child_session(&self, parent_session_id: &str, child_session_id: &str) {
+        let p = parent_session_id.trim();
+        let c = child_session_id.trim();
+        if p.is_empty() || c.is_empty() || p == c {
+            return;
+        }
+        self.parent_children
+            .lock()
+            .await
+            .entry(p.to_string())
+            .or_default()
+            .insert(c.to_string());
     }
 
     pub async fn emit_bg_task_to_session(
@@ -469,6 +651,19 @@ impl SupervisorManager {
 
     pub async fn set_api_endpoint(&self, base_url: String, token: String) {
         *self.api_endpoint.lock().await = (base_url, token);
+    }
+
+    pub async fn set_browser_tokens(&self, rw_token: String, ro_token: String) {
+        *self.browser_tokens.lock().await = (rw_token, ro_token);
+    }
+
+    pub(super) async fn browser_token_for_mode(&self, supervision_mode: &str) -> String {
+        let (rw, ro) = self.browser_tokens.lock().await.clone();
+        if supervision_mode == "triage" {
+            ro
+        } else {
+            rw
+        }
     }
 
     pub fn is_live(&self, session_id: &str) -> bool {
@@ -645,6 +840,22 @@ impl SupervisorManager {
         }))
     }
 
+    pub async fn get_session_config_options(&self, session_id: &str) -> Option<Value> {
+        let sid = session_id.trim();
+        if sid.is_empty() {
+            return None;
+        }
+        let live_opt = self.live.lock().await.get(sid).cloned();
+        if let Some(live) = live_opt {
+            let st = live.state.lock().await;
+            return Some(st.record.config_options.clone());
+        }
+        store::get_supervisor_session(&self.data_dir, sid)
+            .ok()
+            .flatten()
+            .map(|r| r.config_options)
+    }
+
     pub async fn steer_queued_prompt(
         &self,
         session_id: &str,
@@ -787,6 +998,7 @@ impl SupervisorManager {
                 mode
             )));
         }
+        let policy = cap_permission_for_supervision_mode(&mode, &policy);
         let scope_kind = opts.scope_kind.unwrap_or_else(|| "thread".to_string());
         if scope_kind != "thread"
             && scope_kind != "bot"
@@ -896,6 +1108,13 @@ impl SupervisorManager {
             &cwd_norm,
             worktree_path.as_deref(),
         );
+        if mode == "triage" {
+            preamble.push_str(if is_en {
+                "\n\n[Read-Only Triage Guardrail]\nThis session is locked to read-only `triage` mode. Do NOT edit, write, or delete files or run mutating/shell commands—the host permission gate will reject non-read-only tool calls automatically. Stick to read/search/inspection tools."
+            } else {
+                "\n\n【只读 Triage 模式硬约束】\n当前会话已锁定为只读 `triage` 模式：严禁写入、修改、删除文件或执行命令，服务端权限闸门会自动拒绝所有非只读工具调用。请仅使用只读检索、阅读与分析工具。"
+            });
+        }
         // Cache-First Preamble Layering:
         // 1) Stable static prefix (role, workspace, project rules, sorted disabled skills) stays first
         //    so prompt-cache prefixes remain invariant across turns and sibling sessions.
@@ -1067,6 +1286,7 @@ impl SupervisorManager {
                 context_preamble: preamble,
                 context_sent: false,
                 thought_buf: String::new(),
+                thought_started_at: None,
                 msg_buf: String::new(),
                 tool_calls: HashMap::new(),
                 pending_permissions: HashMap::new(),
@@ -1597,6 +1817,7 @@ impl SupervisorManager {
                 context_preamble: packet,
                 context_sent: false,
                 thought_buf: String::new(),
+                thought_started_at: None,
                 msg_buf: String::new(),
                 tool_calls: HashMap::new(),
                 pending_permissions: HashMap::new(),
@@ -1668,7 +1889,8 @@ impl SupervisorManager {
     }
 
     pub async fn resume_session(&self, session_id: &str) -> Result<Value, SupervisorError> {
-        if let Some(existing) = self.live.lock().await.get(session_id).cloned() {
+        let existing_opt = self.live.lock().await.get(session_id).cloned();
+        if let Some(existing) = existing_opt {
             if existing.conn.client.is_running() {
                 return self.get_session_detail(session_id).await;
             }
@@ -1833,6 +2055,7 @@ impl SupervisorManager {
                 context_preamble: preamble,
                 context_sent: resumed_mode == "acp_resume" || resumed_mode == "acp_load",
                 thought_buf: String::new(),
+                thought_started_at: None,
                 msg_buf: String::new(),
                 tool_calls: HashMap::new(),
                 pending_permissions: HashMap::new(),
@@ -2007,6 +2230,7 @@ impl SupervisorManager {
                 context_preamble: preamble,
                 context_sent: false,
                 thought_buf: String::new(),
+                thought_started_at: None,
                 msg_buf: String::new(),
                 tool_calls: HashMap::new(),
                 pending_permissions: HashMap::new(),
@@ -2247,6 +2471,7 @@ impl SupervisorManager {
                 context_preamble: preamble,
                 context_sent: false,
                 thought_buf: String::new(),
+                thought_started_at: None,
                 msg_buf: String::new(),
                 tool_calls: HashMap::new(),
                 pending_permissions: HashMap::new(),
@@ -2433,20 +2658,28 @@ impl SupervisorManager {
         self.save_chat_attachment(fname, None, &bytes)
     }
 
-    /// Stores a browser-dropped general file safely under `runs/_attachments/files/`
-    /// so browser users dragging non-image files receive a real local path chip.
-    pub fn save_dropped_file(
+    /// Default streaming upload cap for browser-dropped general files (1 GiB).
+    /// Can be overridden via `WORKFLOW_MAX_UPLOAD_BYTES` (clamped to 1 MiB ..= 10 GiB).
+    pub const DEFAULT_MAX_DROPPED_FILE_BYTES: u64 = 1024 * 1024 * 1024;
+    /// Tighter upload cap enforced on remote/LAN mobile listeners (20 MiB).
+    pub const REMOTE_MAX_DROPPED_FILE_BYTES: u64 = 20 * 1024 * 1024;
+
+    pub fn max_dropped_file_bytes() -> u64 {
+        const MIN_CAP: u64 = 1024 * 1024;
+        const MAX_CAP: u64 = 10 * 1024 * 1024 * 1024;
+        std::env::var("WORKFLOW_MAX_UPLOAD_BYTES")
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .map(|v| v.clamp(MIN_CAP, MAX_CAP))
+            .unwrap_or(Self::DEFAULT_MAX_DROPPED_FILE_BYTES)
+    }
+
+    /// Allocates a safe, unique target path under `runs/_attachments/files/` for a dropped file
+    /// without buffering its contents in memory.
+    pub fn prepare_dropped_file_target(
         &self,
         raw_filename: &str,
-        bytes: &[u8],
-    ) -> Result<Value, SupervisorError> {
-        const MAX_FILE_BYTES: usize = 20 * 1024 * 1024;
-        if bytes.is_empty() {
-            return Err(SupervisorError::bad_request("上传文件为空"));
-        }
-        if bytes.len() > MAX_FILE_BYTES {
-            return Err(SupervisorError::bad_request("单个拖拽文件不能超过 20 MB"));
-        }
+    ) -> Result<(String, String, PathBuf), SupervisorError> {
         let base_name = raw_filename
             .rsplit(['/', '\\'])
             .next()
@@ -2473,6 +2706,28 @@ impl SupervisorManager {
         let short_id = uuid::Uuid::new_v4().simple().to_string()[..10].to_string();
         let stored_name = format!("{}_{}", short_id, sanitized_name);
         let dest = dir.join(&stored_name);
+        Ok((short_id, sanitized_name, dest))
+    }
+
+    /// Stores a browser-dropped general file safely under `runs/_attachments/files/`
+    /// so browser users dragging non-image files receive a real local path chip.
+    pub fn save_dropped_file(
+        &self,
+        raw_filename: &str,
+        bytes: &[u8],
+    ) -> Result<Value, SupervisorError> {
+        let max_bytes = Self::max_dropped_file_bytes();
+        if bytes.is_empty() {
+            return Err(SupervisorError::bad_request("上传文件为空"));
+        }
+        if (bytes.len() as u64) > max_bytes {
+            let limit_mb = (max_bytes / (1024 * 1024)).max(1);
+            return Err(SupervisorError::bad_request(format!(
+                "单个上传文件不能超过 {} MB",
+                limit_mb
+            )));
+        }
+        let (short_id, sanitized_name, dest) = self.prepare_dropped_file_target(raw_filename)?;
         fs::write(&dest, bytes).map_err(|e| SupervisorError::internal(e.to_string()))?;
         let canon = fs::canonicalize(&dest).unwrap_or(dest);
         Ok(json!({
@@ -3595,6 +3850,7 @@ impl SupervisorManager {
             }
             let mut st = live.state.lock().await;
             st.thought_buf.clear();
+            st.thought_started_at = None;
             st.msg_buf.clear();
         }
         store::delete_supervisor_events_from(&self.data_dir, session_id, from_seq)
@@ -3701,6 +3957,13 @@ impl SupervisorManager {
     pub async fn delete_session(&self, session_id: &str) -> Result<Value, SupervisorError> {
         if self.live.lock().await.contains_key(session_id) {
             let _ = self.close_session(session_id).await;
+        }
+        {
+            let mut pc = self.parent_children.lock().await;
+            pc.remove(session_id);
+            for children in pc.values_mut() {
+                children.remove(session_id);
+            }
         }
         let deleted = store::delete_supervisor_session_checked(&self.data_dir, session_id)
             .map_err(SupervisorError::internal)?;

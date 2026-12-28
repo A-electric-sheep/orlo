@@ -62,6 +62,7 @@ async fn e2e_server_real_workflows_auth_and_webhook_contracts() {
             web_dist_dir: None,
             acp_manager: None,
             supervisor: None,
+            embedded_browser: None,
         },
     )
     .await

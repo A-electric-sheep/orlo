@@ -956,6 +956,7 @@ async fn main() {
                     web_dist_dir: web_dist_override,
                     acp_manager: None,
                     supervisor: None,
+                    embedded_browser: None,
                 },
             )
             .await
@@ -1397,10 +1398,273 @@ async fn main() {
                 }
             }
         }
+        "browser" => {
+            let subcmd = sub.first().map(|s| s.as_str()).unwrap_or("status");
+            let readonly = std::env::var("ORLO_CLI_READONLY")
+                .or_else(|_| std::env::var("ORLO_MCP_READONLY"))
+                .map(|v| matches!(v.trim(), "1" | "true" | "TRUE"))
+                .unwrap_or(false);
+            let gate = orlo_core::privacy::PrivacyGate::from_data_dir(&data_dir);
+            let rest = if sub.len() > 1 { &sub[1..] } else { &[] };
+            let (raw_val, untrusted) = match subcmd {
+                "status" => (
+                    mcp_stdio::browser_api_call("GET", "/api/browser/status", None, 15.0).await,
+                    false,
+                ),
+                "open" => {
+                    if readonly {
+                        (json!({ "ok": false, "error": "orlo browser open is blocked in read-only triage mode" }), false)
+                    } else {
+                        let mut body = Map::new();
+                        let mut i = 0;
+                        while i < rest.len() {
+                            match rest[i].as_str() {
+                                "--space" => { body.insert("space".to_string(), json!(next_flag_val(rest, &mut i, "--space"))); }
+                                "--new-tab" => { body.insert("new_tab".to_string(), json!(true)); }
+                                "--no-reveal" => { body.insert("reveal".to_string(), json!(false)); }
+                                other if !other.starts_with("--") && !body.contains_key("url") => {
+                                    body.insert("url".to_string(), json!(other));
+                                }
+                                _ => {}
+                            }
+                            i += 1;
+                        }
+                        (mcp_stdio::browser_api_call("POST", "/api/browser/open", Some(Value::Object(body)), 25.0).await, true)
+                    }
+                }
+                "show" => {
+                    let mut body = Map::new();
+                    body.insert("visible".to_string(), json!(true));
+                    let mut i = 0;
+                    while i < rest.len() {
+                        if rest[i] == "--tab" {
+                            body.insert("tab_id".to_string(), json!(next_flag_val(rest, &mut i, "--tab")));
+                        }
+                        i += 1;
+                    }
+                    (mcp_stdio::browser_api_call("POST", "/api/browser/panel", Some(Value::Object(body)), 15.0).await, false)
+                }
+                "hide" => {
+                    if readonly {
+                        (json!({ "ok": false, "error": "orlo browser hide is blocked in read-only triage mode" }), false)
+                    } else {
+                        (mcp_stdio::browser_api_call("POST", "/api/browser/panel", Some(json!({ "visible": false })), 15.0).await, false)
+                    }
+                }
+                "tabs" => {
+                    let action = rest.first().filter(|s| !s.starts_with("--")).map(|s| s.as_str()).unwrap_or("list");
+                    if readonly && action != "list" {
+                        (json!({ "ok": false, "error": format!("orlo browser tabs {} is blocked in read-only triage mode", action) }), false)
+                    } else {
+                        let mut tab_id: Option<String> = None;
+                        let mut space: Option<String> = None;
+                        let mut i = 0;
+                        while i < rest.len() {
+                            match rest[i].as_str() {
+                                "--tab" => tab_id = Some(next_flag_val(rest, &mut i, "--tab")),
+                                "--space" => space = Some(next_flag_val(rest, &mut i, "--space")),
+                                _ => {}
+                            }
+                            i += 1;
+                        }
+                        let val = match action {
+                            "list" => mcp_stdio::browser_api_call("GET", "/api/browser/status", None, 15.0).await,
+                            "switch" => mcp_stdio::browser_api_call("POST", "/api/browser/tabs/switch", Some(json!({ "tab_id": tab_id.unwrap_or_default() })), 15.0).await,
+                            "close" => mcp_stdio::browser_api_call("POST", "/api/browser/tabs/close", Some(json!({ "tab_id": tab_id.unwrap_or_default() })), 15.0).await,
+                            "switch-space" | "switch_space" => mcp_stdio::browser_api_call("POST", "/api/browser/spaces/switch", Some(json!({ "space": space.unwrap_or_else(|| "default".to_string()) })), 20.0).await,
+                            other => json!({ "ok": false, "error": format!("Unsupported tabs action: {}", other) }),
+                        };
+                        (val, true)
+                    }
+                }
+                "snap" | "snapshot" => {
+                    let mut body = Map::new();
+                    let mut i = 0;
+                    while i < rest.len() {
+                        match rest[i].as_str() {
+                            "--tab" => { body.insert("tab_id".to_string(), json!(next_flag_val(rest, &mut i, "--tab"))); }
+                            "--max-chars" => {
+                                if let Ok(n) = next_flag_val(rest, &mut i, "--max-chars").parse::<u64>() {
+                                    body.insert("max_chars".to_string(), json!(n));
+                                }
+                            }
+                            "--no-ax" => { body.insert("include_ax_tree".to_string(), json!(false)); }
+                            "--som" => { body.insert("som".to_string(), json!(true)); }
+                            _ => {}
+                        }
+                        i += 1;
+                    }
+                    let timeout = if body.get("som") == Some(&json!(true)) { 25.0 } else { 20.0 };
+                    (mcp_stdio::browser_api_call("POST", "/api/browser/snapshot", Some(Value::Object(body)), timeout).await, true)
+                }
+                "act" => {
+                    if readonly {
+                        (json!({ "ok": false, "error": "orlo browser act is blocked in read-only triage mode" }), false)
+                    } else {
+                        let Some(action) = rest.first().filter(|s| !s.starts_with("--")) else {
+                            eprintln!("Usage: orlo browser act <action> [--tab id] [--ref @eN] [--selector css] [--text t] [--key k] [--x n] [--y n] [--delta-y n] [--timeout ms] [--no-reveal] [--snapshot-after]");
+                            std::process::exit(2);
+                        };
+                        let mut body = Map::new();
+                        body.insert("action".to_string(), json!(action));
+                        let mut i = 1;
+                        while i < rest.len() {
+                            match rest[i].as_str() {
+                                "--tab" => { body.insert("tab_id".to_string(), json!(next_flag_val(rest, &mut i, "--tab"))); }
+                                "--ref" => { body.insert("target_ref".to_string(), json!(next_flag_val(rest, &mut i, "--ref"))); }
+                                "--selector" => { body.insert("selector".to_string(), json!(next_flag_val(rest, &mut i, "--selector"))); }
+                                "--text" => { body.insert("text".to_string(), json!(next_flag_val(rest, &mut i, "--text"))); }
+                                "--key" => { body.insert("key".to_string(), json!(next_flag_val(rest, &mut i, "--key"))); }
+                                "--x" => { if let Ok(n) = next_flag_val(rest, &mut i, "--x").parse::<f64>() { body.insert("x".to_string(), json!(n)); } }
+                                "--y" => { if let Ok(n) = next_flag_val(rest, &mut i, "--y").parse::<f64>() { body.insert("y".to_string(), json!(n)); } }
+                                "--delta-y" => { if let Ok(n) = next_flag_val(rest, &mut i, "--delta-y").parse::<f64>() { body.insert("delta_y".to_string(), json!(n)); } }
+                                "--timeout" => { if let Ok(n) = next_flag_val(rest, &mut i, "--timeout").parse::<u64>() { body.insert("timeout_ms".to_string(), json!(n)); } }
+                                "--idle-ms" => { if let Ok(n) = next_flag_val(rest, &mut i, "--idle-ms").parse::<u64>() { body.insert("idle_ms".to_string(), json!(n)); } }
+                                "--no-reveal" => { body.insert("reveal".to_string(), json!(false)); }
+                                "--snapshot-after" => { body.insert("snapshot_after".to_string(), json!(true)); }
+                                _ => {}
+                            }
+                            i += 1;
+                        }
+                        (mcp_stdio::browser_api_call("POST", "/api/browser/act", Some(Value::Object(body)), 30.0).await, true)
+                    }
+                }
+                "batch" => {
+                    if readonly {
+                        (json!({ "ok": false, "error": "orlo browser batch is blocked in read-only triage mode" }), false)
+                    } else {
+                        let Some(spec_arg) = rest.first().filter(|s| !s.starts_with("--")) else {
+                            eprintln!("Usage: orlo browser batch <json_array_or_@file> [--tab id] [--no-reveal] [--snapshot-after] [--delay-ms ms]");
+                            std::process::exit(2);
+                        };
+                        let raw_json = if let Some(fp) = spec_arg.strip_prefix('@') {
+                            match fs::read_to_string(fp) {
+                                Ok(s) => s,
+                                Err(e) => {
+                                    eprintln!("Failed to read batch file '{}': {}", fp, e);
+                                    std::process::exit(1);
+                                }
+                            }
+                        } else {
+                            spec_arg.to_string()
+                        };
+                        let parsed: Value = match serde_json::from_str(&raw_json) {
+                            Ok(v) => v,
+                            Err(e) => {
+                                eprintln!("Invalid batch JSON: {}", e);
+                                std::process::exit(2);
+                            }
+                        };
+                        let mut body = Map::new();
+                        if parsed.is_array() {
+                            body.insert("actions".to_string(), parsed);
+                        } else if let Some(obj) = parsed.as_object() {
+                            body.extend(obj.clone());
+                        } else {
+                            eprintln!("Batch JSON must be an array of steps or an object containing 'actions'");
+                            std::process::exit(2);
+                        }
+                        let mut i = 1;
+                        while i < rest.len() {
+                            match rest[i].as_str() {
+                                "--tab" => { body.insert("tab_id".to_string(), json!(next_flag_val(rest, &mut i, "--tab"))); }
+                                "--delay-ms" => { if let Ok(n) = next_flag_val(rest, &mut i, "--delay-ms").parse::<u64>() { body.insert("delay_ms".to_string(), json!(n)); } }
+                                "--no-reveal" => { body.insert("reveal".to_string(), json!(false)); }
+                                "--snapshot-after" => { body.insert("snapshot_after".to_string(), json!(true)); }
+                                _ => {}
+                            }
+                            i += 1;
+                        }
+                        (mcp_stdio::browser_api_call("POST", "/api/browser/act", Some(Value::Object(body)), 60.0).await, true)
+                    }
+                }
+                "eval" => {
+                    if readonly {
+                        (json!({ "ok": false, "error": "orlo browser eval is blocked in read-only triage mode" }), false)
+                    } else {
+                        let Some(script) = rest.first().filter(|s| !s.starts_with("--")) else {
+                            eprintln!("Usage: orlo browser eval <script> [--tab id]");
+                            std::process::exit(2);
+                        };
+                        let mut body = Map::new();
+                        body.insert("script".to_string(), json!(script));
+                        let mut i = 1;
+                        while i < rest.len() {
+                            if rest[i] == "--tab" {
+                                body.insert("tab_id".to_string(), json!(next_flag_val(rest, &mut i, "--tab")));
+                            }
+                            i += 1;
+                        }
+                        (mcp_stdio::browser_api_call("POST", "/api/browser/eval", Some(Value::Object(body)), 20.0).await, true)
+                    }
+                }
+                "console" => {
+                    let mut body = Map::new();
+                    let mut i = 0;
+                    while i < rest.len() {
+                        match rest[i].as_str() {
+                            "--tab" => { body.insert("tab_id".to_string(), json!(next_flag_val(rest, &mut i, "--tab"))); }
+                            "--clear" if !readonly => { body.insert("clear".to_string(), json!(true)); }
+                            _ => {}
+                        }
+                        i += 1;
+                    }
+                    (mcp_stdio::browser_api_call("POST", "/api/browser/console", Some(Value::Object(body)), 15.0).await, true)
+                }
+                "viewport" => {
+                    let mut body = Map::new();
+                    let mut i = 0;
+                    while i < rest.len() {
+                        match rest[i].as_str() {
+                            "--tab" => { body.insert("tab_id".to_string(), json!(next_flag_val(rest, &mut i, "--tab"))); }
+                            "--mode" => { body.insert("mode".to_string(), json!(next_flag_val(rest, &mut i, "--mode"))); }
+                            "--width" => { if let Ok(n) = next_flag_val(rest, &mut i, "--width").parse::<u32>() { body.insert("width".to_string(), json!(n)); } }
+                            "--height" => { if let Ok(n) = next_flag_val(rest, &mut i, "--height").parse::<u32>() { body.insert("height".to_string(), json!(n)); } }
+                            "--dpr" => { if let Ok(n) = next_flag_val(rest, &mut i, "--dpr").parse::<f64>() { body.insert("device_scale_factor".to_string(), json!(n)); } }
+                            "--mobile" => { body.insert("mobile".to_string(), json!(true)); }
+                            "--no-auto-fit" => { body.insert("auto_fit".to_string(), json!(false)); }
+                            "--reset" => { body.insert("reset".to_string(), json!(true)); }
+                            _ => {}
+                        }
+                        i += 1;
+                    }
+                    (mcp_stdio::browser_api_call("POST", "/api/browser/viewport", Some(Value::Object(body)), 20.0).await, false)
+                }
+                "shot" | "screenshot" => {
+                    let mut body = Map::new();
+                    let mut i = 0;
+                    while i < rest.len() {
+                        match rest[i].as_str() {
+                            "--tab" => { body.insert("tab_id".to_string(), json!(next_flag_val(rest, &mut i, "--tab"))); }
+                            "--width" => { if let Ok(n) = next_flag_val(rest, &mut i, "--width").parse::<u32>() { body.insert("width".to_string(), json!(n)); } }
+                            "--height" => { if let Ok(n) = next_flag_val(rest, &mut i, "--height").parse::<u32>() { body.insert("height".to_string(), json!(n)); } }
+                            "--dpr" => { if let Ok(n) = next_flag_val(rest, &mut i, "--dpr").parse::<f64>() { body.insert("device_scale_factor".to_string(), json!(n)); } }
+                            "--mobile" => { body.insert("mobile".to_string(), json!(true)); }
+                            "--full-page" => { body.insert("full_page".to_string(), json!(true)); }
+                            "--som" => { body.insert("som".to_string(), json!(true)); }
+                            _ => {}
+                        }
+                        i += 1;
+                    }
+                    let want_som = body.get("som").and_then(|v| v.as_bool()).unwrap_or(false);
+                    (mcp_stdio::browser_api_call("POST", "/api/browser/screenshot", Some(Value::Object(body)), 25.0).await, want_som)
+                }
+                _ => {
+                    eprintln!("Usage: orlo browser <status|open|show|hide|tabs|snap|act|batch|eval|console|viewport|shot> [args]");
+                    std::process::exit(2);
+                }
+            };
+            let out = mcp_stdio::finalize_browser_ai_result(&gate, &raw_val, untrusted);
+            let is_err = out.get("ok") == Some(&json!(false));
+            println!("{}", serde_json::to_string_pretty(&out).unwrap_or_default());
+            if is_err {
+                std::process::exit(1);
+            }
+        }
         _ => {
             println!("Orlo Pure-Rust CLI (orlo)");
             println!("Usage: orlo [--root <dir>] <command> [args]");
-            println!("Commands: health | workspace | list | new | run | runs | inspect | evolve | eval | program | approve | retry | locks | proposals | proposal-review | bots | doctor | sync | serve | mcp | mock-acp");
+            println!("Commands: health | workspace | list | new | run | runs | inspect | evolve | eval | program | browser | approve | retry | locks | proposals | proposal-review | bots | doctor | sync | serve | mcp | mock-acp");
         }
     }
 }

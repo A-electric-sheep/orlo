@@ -15,6 +15,7 @@ import {
   FileText,
   FlaskConical,
   FolderOpen,
+  Globe,
   HelpCircle,
   ImagePlus,
   Layers,
@@ -87,7 +88,7 @@ function SlashCmdIcon({ cmd, size = 15 }: { cmd: string; size?: number }) {
 
 export interface ContextChip {
   id: string;
-  kind: "node" | "skill" | "file" | "tool" | "workflow" | "code";
+  kind: "node" | "skill" | "file" | "tool" | "workflow" | "code" | "browser";
   label: string;
   value: string;
   path?: string;
@@ -152,11 +153,16 @@ interface AgentComposerProps {
   worktreePath?: string;
   variant?: "dock" | "hero" | "main";
   extraFooterLeft?: React.ReactNode;
-  /** Optional controlled draft — lets the parent store persist unsent text/chips across unmounts. */
+  /** Optional controlled draft — lets the parent store persist unsent text/chips/attachments across threads & unmounts. */
+  draftKey?: string;
   draftText?: string;
   onDraftTextChange?: (text: string) => void;
   draftChips?: ContextChip[];
   onDraftChipsChange?: (chips: ContextChip[]) => void;
+  draftAttachments?: ChatAttachment[];
+  onDraftAttachmentsChange?: (
+    attachments: ChatAttachment[] | ((prev: ChatAttachment[]) => ChatAttachment[])
+  ) => void;
   onSlashCommand?: (cmd: string, args: string, chips: ContextChip[]) => boolean | void | Promise<boolean | void>;
   onSend: (
     composedPrompt: string,
@@ -188,10 +194,13 @@ export const AgentComposer: React.FC<AgentComposerProps> = ({
   worktreePath,
   variant = "dock",
   extraFooterLeft,
+  draftKey,
   draftText,
   onDraftTextChange,
   draftChips,
   onDraftChipsChange,
+  draftAttachments,
+  onDraftAttachmentsChange,
   onSlashCommand,
   onSend,
   onStop,
@@ -208,12 +217,15 @@ export const AgentComposer: React.FC<AgentComposerProps> = ({
 
   const [innerText, setInnerText] = useState("");
   const [innerChips, setInnerChips] = useState<ContextChip[]>([]);
-  const [images, setImages] = useState<ChatAttachment[]>([]);
+  const [innerImages, setInnerImages] = useState<ChatAttachment[]>([]);
   const [dragOver, setDragOver] = useState(false);
   const text = draftText !== undefined ? draftText : innerText;
   const chips = draftChips !== undefined ? draftChips : innerChips;
+  const images = draftAttachments !== undefined ? draftAttachments : innerImages;
   const chipsRef = useRef<ContextChip[]>(chips);
   chipsRef.current = chips;
+  const imagesRef = useRef<ChatAttachment[]>(images);
+  imagesRef.current = images;
   const setText = (next: string | ((prev: string) => string)) => {
     const value = typeof next === "function" ? next(text) : next;
     if (onDraftTextChange) onDraftTextChange(value);
@@ -224,6 +236,19 @@ export const AgentComposer: React.FC<AgentComposerProps> = ({
     chipsRef.current = value;
     if (onDraftChipsChange) onDraftChipsChange(value);
     else setInnerChips(value);
+  };
+  const setImages = (
+    next: ChatAttachment[] | ((prev: ChatAttachment[]) => ChatAttachment[])
+  ) => {
+    if (onDraftAttachmentsChange) {
+      onDraftAttachmentsChange(next);
+    } else {
+      setInnerImages((prev) => {
+        const value = typeof next === "function" ? next(prev) : next;
+        imagesRef.current = value;
+        return value;
+      });
+    }
   };
   const [dismissedAutoNode, setDismissedAutoNode] = useState<string | null>(null);
   const [menuMode, setMenuMode] = useState<"none" | "mention" | "slash" | "slash_arg">("none");
@@ -292,6 +317,11 @@ export const AgentComposer: React.FC<AgentComposerProps> = ({
   const blobUrlsRef = useRef<Set<string>>(new Set());
 
   useEffect(() => {
+    setMenuMode("none");
+    setPlusMenuOpen(false);
+  }, [draftKey]);
+
+  useEffect(() => {
     return () => {
       blobUrlsRef.current.forEach((u) => URL.revokeObjectURL(u));
       blobUrlsRef.current.clear();
@@ -320,6 +350,10 @@ export const AgentComposer: React.FC<AgentComposerProps> = ({
       return;
     }
     const batch = files.slice(0, remaining);
+    const updateOriginImages = onDraftAttachmentsChange
+      ? onDraftAttachmentsChange
+      : (next: ChatAttachment[] | ((prev: ChatAttachment[]) => ChatAttachment[])) =>
+          setInnerImages(next);
     for (const file of batch) {
       if (file.size > MAX_IMAGE_BYTES) {
         showToast(`图片 ${file.name} 超过 20 MB 限制`, "error");
@@ -338,18 +372,24 @@ export const AgentComposer: React.FC<AgentComposerProps> = ({
         previewUrl,
         uploading: true,
       };
-      setImages((prev) => [...prev, placeholder]);
+      updateOriginImages((prev) => [...prev, placeholder]);
       try {
         const uploaded = await api.uploadChatAttachment(file);
-        setImages((prev) =>
+        updateOriginImages((prev) =>
           prev.map((item) =>
-            item.id === tempId ? { ...uploaded, previewUrl, uploading: false } : item
+            item.id === tempId
+              ? { ...uploaded, previewUrl: uploaded.url ? undefined : previewUrl, uploading: false }
+              : item
           )
         );
+        if (uploaded.url && blobUrlsRef.current.has(previewUrl)) {
+          URL.revokeObjectURL(previewUrl);
+          blobUrlsRef.current.delete(previewUrl);
+        }
       } catch (err: any) {
         URL.revokeObjectURL(previewUrl);
         blobUrlsRef.current.delete(previewUrl);
-        setImages((prev) => prev.filter((item) => item.id !== tempId));
+        updateOriginImages((prev) => prev.filter((item) => item.id !== tempId));
         showToast(err?.message || `上传图片 ${file.name} 失败`, "error");
       }
     }
@@ -993,8 +1033,14 @@ export const AgentComposer: React.FC<AgentComposerProps> = ({
       if (c.kind === "file") {
         return `- 关联本地路径: \`${c.value}\``;
       }
-      if (c.kind === "code") {
-        const header = `- 引用代码片段: \`${c.value}\` (${c.label})`;
+      if (c.kind === "code" || c.kind === "browser") {
+        const prefix =
+          c.kind === "browser"
+            ? c.id.startsWith("browser:console:")
+              ? "引用浏览器日志"
+              : "引用网页元素"
+            : "引用代码片段";
+        const header = `- ${prefix}: \`${c.value}\` (${c.label})`;
         const snip = (c.snippet || "").replace(/\r\n/g, "\n").trimEnd();
         if (!snip) return header;
         const lang = c.language && c.language !== "plaintext" ? c.language : "";
@@ -1280,10 +1326,13 @@ export const AgentComposer: React.FC<AgentComposerProps> = ({
           <div className="composer-chips">
             {effectiveChips.map((chip) => {
               const snippetTip =
-                chip.kind === "code" && chip.snippet
+                (chip.kind === "code" || chip.kind === "browser") && chip.snippet
                   ? `\n${chip.snippet.split(/\r?\n/).slice(0, 4).join("\n")}`
                   : "";
-              const chipTitle = chip.kind === "code" ? `${chip.value}${snippetTip}` : chip.label;
+              const chipTitle =
+                chip.kind === "code" || chip.kind === "browser"
+                  ? `${chip.value}${snippetTip}`
+                  : chip.label;
               return (
               <span
                 key={chip.id}
@@ -1292,15 +1341,23 @@ export const AgentComposer: React.FC<AgentComposerProps> = ({
                     ? "ctx-skill"
                     : chip.kind === "file"
                       ? "ctx-file"
-                      : chip.kind === "code"
+                      : chip.kind === "code" || chip.kind === "browser"
                         ? "ctx-code"
                         : ""
                 }`}
-                data-testid={chip.kind === "code" ? "composer-code-chip" : undefined}
+                data-testid={
+                  chip.kind === "code"
+                    ? "composer-code-chip"
+                    : chip.kind === "browser"
+                      ? "composer-browser-chip"
+                      : undefined
+                }
                 title={chipTitle}
               >
                 {chip.kind === "skill" ? (
                   <Sparkles size={10} style={{ flexShrink: 0 }} />
+                ) : chip.kind === "browser" ? (
+                  <Globe size={10.5} style={{ flexShrink: 0 }} />
                 ) : chip.kind === "file" || chip.kind === "code" ? (
                   <FileCode2 size={10.5} style={{ flexShrink: 0 }} />
                 ) : (

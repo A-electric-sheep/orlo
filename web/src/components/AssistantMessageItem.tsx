@@ -202,6 +202,17 @@ export const AssistantMessageItem: React.FC<AssistantMessageItemProps> = React.m
       [isActivelyStreaming, content]
     );
 
+    if (
+      !isLive &&
+      !isActivelyStreaming &&
+      !content.trim() &&
+      inlineArtifacts.length === 0 &&
+      (!changedFiles || changedFiles.length === 0) &&
+      !hasBgTasks
+    ) {
+      return null;
+    }
+
     const suppressHeader = hideHeader || isIntermediate;
     const rootClass = [
       "ade-msg-ai",

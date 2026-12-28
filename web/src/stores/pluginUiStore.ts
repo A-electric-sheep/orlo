@@ -1,5 +1,10 @@
 import { create } from "zustand";
-import type { PluginInfo } from "../types";
+import type {
+  PluginDockAction,
+  PluginHeaderAction,
+  PluginInfo,
+  SplitPluginBadge,
+} from "../types";
 
 export interface BubblePos {
   fx: number;
@@ -22,6 +27,7 @@ export interface SerialDecodePref {
 
 interface PersistedPluginPrefs {
   dockVisible: Record<string, boolean>;
+  headerVisible: Record<string, boolean>;
   bubbleEnabled: Record<string, boolean>;
   bubblePos: Record<string, BubblePos>;
   windowRects: Record<string, PersistedWindowRect>;
@@ -34,6 +40,7 @@ const STORAGE_KEY = "wf_plugin_ui_prefs_v1";
 function loadPrefs(): PersistedPluginPrefs {
   const empty: PersistedPluginPrefs = {
     dockVisible: {},
+    headerVisible: {},
     bubbleEnabled: {},
     bubblePos: {},
     windowRects: {},
@@ -47,6 +54,7 @@ function loadPrefs(): PersistedPluginPrefs {
     const p = JSON.parse(raw);
     return {
       dockVisible: p?.dockVisible && typeof p.dockVisible === "object" ? p.dockVisible : {},
+      headerVisible: p?.headerVisible && typeof p.headerVisible === "object" ? p.headerVisible : {},
       bubbleEnabled: p?.bubbleEnabled && typeof p.bubbleEnabled === "object" ? p.bubbleEnabled : {},
       bubblePos: p?.bubblePos && typeof p.bubblePos === "object" ? p.bubblePos : {},
       windowRects: p?.windowRects && typeof p.windowRects === "object" ? p.windowRects : {},
@@ -107,13 +115,172 @@ export function resolveWorkbenchVisible(p: PluginInfo): boolean {
   return isPluginWorkbenchCapable(p);
 }
 
+export function isPluginHeaderCapable(p: PluginInfo): boolean {
+  const id = p.tool_id || p.id || "";
+  if (!id || id === "orlo-runtime" || p.builtin) return false;
+  if (p.ui?.surface?.includes("header")) return true;
+  return p.ui?.header_enabled === true;
+}
+
+export function resolveHeaderVisible(
+  p: PluginInfo,
+  overrides: Record<string, boolean>
+): boolean {
+  const id = p.tool_id || p.id || "";
+  if (!id || id === "orlo-runtime" || p.builtin) return false;
+  if (!p.enabled) return false;
+  if (!isPluginHeaderCapable(p)) return false;
+  if (typeof overrides[id] === "boolean") return overrides[id];
+  if (typeof p.ui?.header_enabled === "boolean") return p.ui.header_enabled;
+  return Boolean(p.ui?.surface?.includes("header"));
+}
+
+export function isPluginSplitPaneCapable(p: PluginInfo): boolean {
+  const id = p.tool_id || p.id || "";
+  if (!id || id === "orlo-runtime" || p.builtin) return false;
+  if (p.ui?.surface?.includes("split_pane")) return true;
+  return p.ui?.split_pane_enabled === true;
+}
+
+export function resolveSplitPaneEnabled(p: PluginInfo): boolean {
+  const id = p.tool_id || p.id || "";
+  if (!id || id === "orlo-runtime" || p.builtin) return false;
+  if (!p.enabled) return false;
+  if (typeof p.ui?.split_pane_enabled === "boolean") return p.ui.split_pane_enabled;
+  return Boolean(p.ui?.surface?.includes("split_pane"));
+}
+
+export function resolvePluginHeaderAction(p: PluginInfo): PluginHeaderAction {
+  const declared = p.ui?.header_action;
+  if (
+    declared === "split_pane" ||
+    declared === "floating" ||
+    declared === "popover" ||
+    declared === "workbench"
+  ) {
+    return declared;
+  }
+  if (resolveSplitPaneEnabled(p) || isPluginSplitPaneCapable(p)) return "split_pane";
+  if (resolveWorkbenchVisible(p) || isPluginWorkbenchCapable(p)) return "workbench";
+  if (p.ui?.surface?.includes("dock")) return "popover";
+  return "floating";
+}
+
+export function resolvePluginDockAction(p: PluginInfo): PluginDockAction {
+  const declared = p.ui?.dock_action;
+  if (
+    declared === "popover" ||
+    declared === "split_pane" ||
+    declared === "floating" ||
+    declared === "workbench"
+  ) {
+    return declared;
+  }
+  return "popover";
+}
+
+export function resolvePluginShortLabel(p: PluginInfo): string {
+  const explicit = (p.ui?.dock_label || "").trim();
+  if (explicit) return explicit;
+  const id = p.tool_id || p.id || "";
+  if (id === "serialkit") return "串口";
+  if (id === "dsh-visio") return "Visio";
+  if (id === "ego-browser") return "浏览器";
+  const lbl = (p.label || id).trim();
+  return lbl.length > 10 ? `${lbl.slice(0, 10)}…` : lbl;
+}
+
+export interface SplitWidthClampInput {
+  requestedPx: number;
+  currentPx?: number | null;
+  workspaceWidth: number;
+  drawerWidth?: number;
+  minChatPx?: number;
+  maxPct?: number;
+  maxCapPx?: number;
+}
+
+export interface SplitWidthClampResult {
+  widthPx: number;
+  maxAllowedPx: number;
+  satisfied: boolean;
+  changed: boolean;
+}
+
+/**
+ * Computes a safe right-hand split-pane pixel width for `splitPane.requestMinWidth(px)`
+ * or `ui.split_pane_default_width`, preserving a readable chat column (`minChatPx`) and
+ * never exceeding `maxPct` of the available workspace width or `maxCapPx`.
+ */
+export function computeRequestedSplitWidth(
+  input: SplitWidthClampInput
+): SplitWidthClampResult {
+  const drawerW = Math.max(0, Number.isFinite(input.drawerWidth) ? Number(input.drawerWidth) : 0);
+  const availW = Math.max(280, Math.floor(input.workspaceWidth - drawerW));
+  const minChatPx = input.minChatPx ?? 300;
+  const maxPct = input.maxPct ?? 0.76;
+  const maxCapPx = input.maxCapPx ?? 1200;
+
+  const byChatFloor = Math.max(280, availW - minChatPx);
+  const byPctCap = Math.max(280, Math.floor(availW * maxPct));
+  const maxAllowedPx = Math.min(maxCapPx, byChatFloor, byPctCap);
+
+  const curPx =
+    typeof input.currentPx === "number" && Number.isFinite(input.currentPx) && input.currentPx > 0
+      ? Math.round(input.currentPx)
+      : 0;
+  const reqPx = Math.max(280, Math.ceil(input.requestedPx));
+  const desiredPx = Math.max(curPx, reqPx);
+  const widthPx = Math.min(maxAllowedPx, desiredPx);
+
+  return {
+    widthPx,
+    maxAllowedPx,
+    satisfied: widthPx >= reqPx,
+    changed: widthPx > curPx,
+  };
+}
+
+export interface InitialPluginSplitWidthInput {
+  defaultWidthPx: number;
+  savedSplitWidthPx?: number | null;
+  workspaceWidth: number;
+  drawerWidth?: number;
+  minChatPx?: number;
+  maxPct?: number;
+  maxCapPx?: number;
+}
+
+/**
+ * Resolves the initial pixel width when opening a plugin split pane that declares
+ * `ui.split_pane_default_width`:
+ * - When no saved width exists, uses `defaultWidthPx` clamped to `maxAllowedPx` (so narrow
+ *   workspaces strictly keep `chatW >= minChatPx`).
+ * - When a saved width exists, widens up to `cappedDefault` if narrower, and clamps to
+ *   `maxAllowedPx` so opening a plugin never squeezes chat below `minChatPx`.
+ */
+export function resolveInitialPluginSplitWidth(
+  input: InitialPluginSplitWidthInput
+): number {
+  const res = computeRequestedSplitWidth({
+    requestedPx: input.defaultWidthPx,
+    currentPx: input.savedSplitWidthPx ?? null,
+    workspaceWidth: input.workspaceWidth,
+    drawerWidth: input.drawerWidth,
+    minChatPx: input.minChatPx ?? 320,
+    maxPct: input.maxPct ?? 0.76,
+    maxCapPx: input.maxCapPx ?? 1200,
+  });
+  return res.widthPx;
+}
+
 export function resolveDockVisible(
   p: PluginInfo,
   overrides: Record<string, boolean>
 ): boolean {
   const id = p.tool_id || p.id || "";
-  if (typeof overrides[id] === "boolean") return overrides[id];
   if (!p.enabled) return false;
+  if (typeof overrides[id] === "boolean") return overrides[id];
   if (typeof p.ui?.dock_enabled === "boolean") return p.ui.dock_enabled;
   if (Array.isArray(p.ui?.surface) && p.ui.surface.length > 0) {
     return p.ui.surface.includes("dock");
@@ -126,8 +293,8 @@ export function resolveBubbleEnabled(
   overrides: Record<string, boolean>
 ): boolean {
   const id = p.tool_id || p.id || "";
-  if (typeof overrides[id] === "boolean") return overrides[id];
   if (!p.enabled) return false;
+  if (typeof overrides[id] === "boolean") return overrides[id];
   return p.ui?.bubble_enabled === true;
 }
 
@@ -161,9 +328,18 @@ interface PluginUiState extends PersistedPluginPrefs {
   >;
   /** Runtime sidebar badge text/number pushed by workbench plugins via ctx.get("workbench").setNavBadge(). */
   workbenchBadges: Record<string, string | number | null>;
+  /** Currently active right-hand split-pane plugin ID (null = none). */
+  activeSplitPluginId: string | null;
+  /** Optional launch parameters passed when opening a plugin split pane. */
+  splitPluginLaunchParams: Record<string, unknown> | null;
+  /** Tracks the most recent user-initiated split-pane dismissal (non-persisted). */
+  lastUserDismissedSplit: { pluginId: string; at: number } | null;
+  /** Runtime status pill pushed by split-pane plugins via ctx.get("splitPane").setHeaderBadge(). */
+  splitPluginBadges: Record<string, SplitPluginBadge | null>;
 
   setOpenDockPopoverId: (id: string | null) => void;
   setDockVisible: (pluginId: string, visible: boolean) => void;
+  setHeaderVisible: (pluginId: string, visible: boolean) => void;
   setBubbleEnabled: (pluginId: string, enabled: boolean) => void;
   setBubblePos: (pluginId: string, pos: BubblePos) => void;
   saveWindowRect: (pluginId: string, patch: Partial<PersistedWindowRect>) => void;
@@ -176,11 +352,17 @@ interface PluginUiState extends PersistedPluginPrefs {
     summary: { connected: boolean; label: string; rate?: number; online: boolean }
   ) => void;
   setWorkbenchBadge: (pluginId: string, badge: string | number | null) => void;
+  openPluginSplitPane: (pluginId: string, params?: Record<string, unknown> | null) => void;
+  closePluginSplitPane: (byUser?: boolean) => void;
+  wasPluginSplitDismissedRecently: (pluginId: string, windowMs?: number) => boolean;
+  togglePluginSplitPane: (pluginId: string, params?: Record<string, unknown> | null) => void;
+  setSplitPluginBadge: (pluginId: string, badge: SplitPluginBadge | null) => void;
 }
 
 function persistSnapshot(s: PluginUiState) {
   savePrefs({
     dockVisible: s.dockVisible,
+    headerVisible: s.headerVisible,
     bubbleEnabled: s.bubbleEnabled,
     bubblePos: s.bubblePos,
     windowRects: s.windowRects,
@@ -194,6 +376,10 @@ export const usePluginUiStore = create<PluginUiState>((set, get) => ({
   openDockPopoverId: null,
   liveDockSummaries: {},
   workbenchBadges: {},
+  activeSplitPluginId: null,
+  splitPluginLaunchParams: null,
+  lastUserDismissedSplit: null,
+  splitPluginBadges: {},
 
   setOpenDockPopoverId: (openDockPopoverId) => set({ openDockPopoverId }),
 
@@ -202,6 +388,14 @@ export const usePluginUiStore = create<PluginUiState>((set, get) => ({
       const next = { ...s, dockVisible: { ...s.dockVisible, [pluginId]: visible } };
       persistSnapshot(next);
       return { dockVisible: next.dockVisible };
+    });
+  },
+
+  setHeaderVisible: (pluginId, visible) => {
+    set((s) => {
+      const next = { ...s, headerVisible: { ...s.headerVisible, [pluginId]: visible } };
+      persistSnapshot(next);
+      return { headerVisible: next.headerVisible };
     });
   },
 
@@ -310,4 +504,140 @@ export const usePluginUiStore = create<PluginUiState>((set, get) => ({
       };
     });
   },
+
+  openPluginSplitPane: (pluginId, params) => {
+    const cleanId = (pluginId || "").trim();
+    if (!cleanId) return;
+    set({
+      activeSplitPluginId: cleanId,
+      splitPluginLaunchParams: params ?? null,
+      lastUserDismissedSplit: null,
+    });
+  },
+
+  closePluginSplitPane: (byUser = false) => {
+    set((s) => {
+      if (s.activeSplitPluginId === null && s.splitPluginLaunchParams === null) return s;
+      const nextDismissed =
+        byUser && s.activeSplitPluginId
+          ? { pluginId: s.activeSplitPluginId, at: Date.now() }
+          : s.lastUserDismissedSplit;
+      return {
+        activeSplitPluginId: null,
+        splitPluginLaunchParams: null,
+        lastUserDismissedSplit: nextDismissed,
+      };
+    });
+  },
+
+  wasPluginSplitDismissedRecently: (pluginId, windowMs = 15_000) => {
+    const d = get().lastUserDismissedSplit;
+    if (!d || d.pluginId !== pluginId) return false;
+    return Date.now() - d.at < windowMs;
+  },
+
+  togglePluginSplitPane: (pluginId, params) => {
+    const cleanId = (pluginId || "").trim();
+    if (!cleanId) return;
+    if (get().activeSplitPluginId === cleanId) {
+      get().closePluginSplitPane();
+    } else {
+      get().openPluginSplitPane(cleanId, params);
+    }
+  },
+
+  setSplitPluginBadge: (pluginId, badge) => {
+    set((s) => {
+      const text = badge?.text?.trim() || "";
+      const normalized: SplitPluginBadge | null = text
+        ? { text, tone: badge?.tone || "muted" }
+        : null;
+      const prev = s.splitPluginBadges[pluginId] ?? null;
+      if (
+        (prev === null && normalized === null) ||
+        (prev !== null &&
+          normalized !== null &&
+          prev.text === normalized.text &&
+          prev.tone === normalized.tone)
+      ) {
+        return s;
+      }
+      return {
+        splitPluginBadges: {
+          ...s.splitPluginBadges,
+          [pluginId]: normalized,
+        },
+      };
+    });
+  },
 }));
+
+export interface EmbeddedBrowserHostEventPayload {
+  kind?: string;
+  reveal?: boolean;
+  force?: boolean;
+  reason?: string;
+  tab_id?: string | null;
+}
+
+export function findEmbeddedBrowserPlugin(
+  plugins?: PluginInfo[] | null
+): PluginInfo | null {
+  if (!Array.isArray(plugins)) return null;
+  return (
+    plugins.find(
+      (p) =>
+        Boolean(p.enabled) &&
+        Boolean(p.has_embedded_webview) &&
+        resolveSplitPaneEnabled(p)
+    ) ?? null
+  );
+}
+
+export interface EmbeddedBrowserEventDeps {
+  plugins?: PluginInfo[] | null;
+  activeTab: string;
+  setActiveTab: (tab: "threads") => void;
+  activeSplitPluginId: string | null;
+  openPluginSplitPane: (pluginId: string, params?: Record<string, unknown> | null) => void;
+  closePluginSplitPane: (byUser?: boolean) => void;
+  wasDismissedRecently: (pluginId: string) => boolean;
+}
+
+export function applyEmbeddedBrowserHostEvent(
+  payload: EmbeddedBrowserHostEventPayload | null | undefined,
+  deps: EmbeddedBrowserEventDeps
+): "revealed" | "hidden" | "ignored" {
+  const kind = payload?.kind;
+  if (kind !== "ai_reveal" && kind !== "ai_hide") return "ignored";
+  const plugin = findEmbeddedBrowserPlugin(deps.plugins);
+  if (!plugin) return "ignored";
+  const pid = plugin.tool_id || plugin.id || "";
+  if (!pid) return "ignored";
+
+  if (kind === "ai_hide") {
+    if (deps.activeSplitPluginId === pid) {
+      deps.closePluginSplitPane(false);
+      return "hidden";
+    }
+    return "ignored";
+  }
+
+  const force = Boolean(payload?.force);
+  if (!force && deps.wasDismissedRecently(pid)) return "ignored";
+  if (deps.activeTab !== "threads") {
+    if (force) {
+      deps.setActiveTab("threads");
+    } else {
+      return "ignored";
+    }
+  }
+  deps.openPluginSplitPane(pid, {
+    engine: "embedded",
+    source: "ai",
+    reason: payload?.reason || "ai",
+    tabId: payload?.tab_id ?? null,
+    ts: Date.now(),
+  });
+  return "revealed";
+}

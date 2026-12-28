@@ -7,6 +7,7 @@ pub mod batch_tools;
 pub mod bots;
 pub mod cli_bridge;
 pub mod copilot;
+pub mod embedded_browser;
 pub mod engine;
 pub mod eval;
 pub mod evolution;

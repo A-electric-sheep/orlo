@@ -41,9 +41,13 @@ import { useRunStore } from "../stores/runStore";
 import { useWindowStore } from "../stores/windowStore";
 import { useWorkbenchStore } from "../stores/workbenchStore";
 import {
+  isPluginHeaderCapable,
+  isPluginSplitPaneCapable,
   isPluginUiCapable,
   resolveBubbleEnabled,
   resolveDockVisible,
+  resolveHeaderVisible,
+  resolveSplitPaneEnabled,
   resolveWorkbenchVisible,
   usePluginUiStore,
 } from "../stores/pluginUiStore";
@@ -67,8 +71,10 @@ export const PluginsView: React.FC = () => {
   const setActiveTab = useGraphStore((s) => s.setActiveTab);
   const openWindow = useWindowStore((s) => s.openWindow);
   const dockVisibleMap = usePluginUiStore((s) => s.dockVisible);
+  const headerVisibleMap = usePluginUiStore((s) => s.headerVisible);
   const bubbleEnabledMap = usePluginUiStore((s) => s.bubbleEnabled);
   const setDockVisible = usePluginUiStore((s) => s.setDockVisible);
+  const setHeaderVisible = usePluginUiStore((s) => s.setHeaderVisible);
   const setBubbleEnabled = usePluginUiStore((s) => s.setBubbleEnabled);
   const preferredProviderId = useWorkbenchStore((s) => s.preferredProviderId);
   const setPreferredProviderId = useWorkbenchStore((s) => s.setPreferredProviderId);
@@ -91,6 +97,7 @@ export const PluginsView: React.FC = () => {
   const [editingPlugin, setEditingPlugin] = useState<PluginInfo | null>(null);
   const [togglingPluginId, setTogglingPluginId] = useState<string | null>(null);
   const [togglingWorkbenchId, setTogglingWorkbenchId] = useState<string | null>(null);
+  const [togglingSurfaceKey, setTogglingSurfaceKey] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState("");
   const [sectionFilter, setSectionFilter] = useState<"acp" | "orchestrator" | "mcp" | "skills" | "plugins">("acp");
   const pageScrollRef = useRef<HTMLDivElement | null>(null);
@@ -406,6 +413,9 @@ export const PluginsView: React.FC = () => {
     setTogglingPluginId(pid);
     try {
       const res = await api.patchPlugin(pid, { enabled: nextEnabled });
+      if (!nextEnabled && usePluginUiStore.getState().activeSplitPluginId === pid) {
+        usePluginUiStore.getState().closePluginSplitPane();
+      }
       if (Array.isArray(res.plugins)) {
         setPlugins(res.plugins);
       }
@@ -456,6 +466,87 @@ export const PluginsView: React.FC = () => {
       showToast(err?.message || "切换工作台挂载状态失败", "error");
     } finally {
       setTogglingWorkbenchId(null);
+    }
+  };
+
+  const handleTogglePluginHeader = async (p: PluginInfo) => {
+    const pid = p.tool_id || p.id || "";
+    if (!pid || pid === "orlo-runtime" || p.builtin) return;
+    const currentlyVisible = resolveHeaderVisible(p, headerVisibleMap);
+    const nextVisible = !currentlyVisible;
+    const existingSurface = Array.isArray(p.ui?.surface)
+      ? [...p.ui.surface]
+      : isPluginUiCapable(p)
+        ? (["dock", "floating", "inline"] as const)
+        : (["floating"] as const);
+    const withoutHeader = existingSurface.filter((s) => s !== "header");
+    const nextSurface = nextVisible ? [...withoutHeader, "header" as const] : withoutHeader;
+    setHeaderVisible(pid, nextVisible);
+    setTogglingSurfaceKey(`header:${pid}`);
+    try {
+      const res = await api.patchPlugin(pid, {
+        ui: {
+          ...(p.ui || {}),
+          surface: nextSurface,
+          header_enabled: nextVisible,
+        },
+      });
+      if (Array.isArray(res.plugins)) {
+        setPlugins(res.plugins);
+      }
+      void refreshOverview();
+      showToast(
+        nextVisible
+          ? `已将「${p.label || pid}」加入对话顶栏`
+          : `已从对话顶栏隐藏「${p.label || pid}」`,
+        "info"
+      );
+    } catch (err: any) {
+      setHeaderVisible(pid, currentlyVisible);
+      showToast(err?.message || "切换顶栏显示失败", "error");
+    } finally {
+      setTogglingSurfaceKey(null);
+    }
+  };
+
+  const handleTogglePluginSplitPane = async (p: PluginInfo) => {
+    const pid = p.tool_id || p.id || "";
+    if (!pid || pid === "orlo-runtime" || p.builtin) return;
+    const currentlyEnabled = resolveSplitPaneEnabled(p);
+    const nextEnabled = !currentlyEnabled;
+    const existingSurface = Array.isArray(p.ui?.surface)
+      ? [...p.ui.surface]
+      : isPluginUiCapable(p)
+        ? (["dock", "floating", "inline"] as const)
+        : (["floating"] as const);
+    const withoutSplit = existingSurface.filter((s) => s !== "split_pane");
+    const nextSurface = nextEnabled ? [...withoutSplit, "split_pane" as const] : withoutSplit;
+    setTogglingSurfaceKey(`split:${pid}`);
+    try {
+      const res = await api.patchPlugin(pid, {
+        ui: {
+          ...(p.ui || {}),
+          surface: nextSurface,
+          split_pane_enabled: nextEnabled,
+        },
+      });
+      if (!nextEnabled && usePluginUiStore.getState().activeSplitPluginId === pid) {
+        usePluginUiStore.getState().closePluginSplitPane();
+      }
+      if (Array.isArray(res.plugins)) {
+        setPlugins(res.plugins);
+      }
+      void refreshOverview();
+      showToast(
+        nextEnabled
+          ? `已为「${p.label || pid}」开启右侧分栏支持`
+          : `已关闭「${p.label || pid}」右侧分栏支持`,
+        "info"
+      );
+    } catch (err: any) {
+      showToast(err?.message || "切换分栏状态失败", "error");
+    } finally {
+      setTogglingSurfaceKey(null);
     }
   };
 
@@ -1475,15 +1566,25 @@ export const PluginsView: React.FC = () => {
                     .join(" · ");
                   const uiCapable = isPluginUiCapable(p);
                   const inDock = uiCapable ? resolveDockVisible(p, dockVisibleMap) : false;
+                  const inHeader = !isCore && isEnabled ? resolveHeaderVisible(p, headerVisibleMap) : false;
+                  const inSplitPane = !isCore && isEnabled ? resolveSplitPaneEnabled(p) : false;
                   const inBubble = uiCapable ? resolveBubbleEnabled(p, bubbleEnabledMap) : false;
                   const inWorkbench = !isCore ? resolveWorkbenchVisible(p) : false;
                   const canToggleWorkbench = !isCore && isEnabled && (uiCapable || Boolean(p.has_client_bundle));
+                  const canToggleHeader =
+                    !isCore &&
+                    isEnabled &&
+                    (isPluginHeaderCapable(p) || uiCapable || Boolean(p.has_client_bundle));
+                  const canToggleSplit =
+                    !isCore &&
+                    isEnabled &&
+                    (isPluginSplitPaneCapable(p) || Boolean(p.has_client_bundle) || Boolean(p.web_url));
                   return (
                     <div key={pid} className="ade-dir-item-wrap">
                       <div className={`ade-engine-card ${isEnabled ? "" : "is-muted"}`} data-testid={`plugin-card-${pid}`}>
                         <div className="ade-engine-card-top">
                           <div className={`ade-dir-icon ${getPluginTone(pid, ok)}`}>
-                            <PluginGlyph pluginId={pid} size={18} />
+                            <PluginGlyph plugin={p} pluginId={pid} size={18} />
                           </div>
                           <div className="ade-dir-body">
                             <div className="ade-dir-title-row">
@@ -1532,7 +1633,7 @@ export const PluginsView: React.FC = () => {
                             )}
                           </div>
                           <div className="ade-dir-actions">
-                            {((uiCapable && isEnabled) || canToggleWorkbench) && (
+                            {((uiCapable && isEnabled) || canToggleWorkbench || canToggleHeader || canToggleSplit) && (
                               <div
                                 className="ade-surface-toggle-group"
                                 role="group"
@@ -1549,6 +1650,32 @@ export const PluginsView: React.FC = () => {
                                     onClick={() => void handleTogglePluginWorkbench(p)}
                                   >
                                     工作台
+                                  </button>
+                                )}
+                                {canToggleHeader && (
+                                  <button
+                                    type="button"
+                                    className={`ade-dir-ghost-toggle ${inHeader ? "active" : ""}`}
+                                    aria-pressed={inHeader}
+                                    data-testid={`plugin-header-toggle-${pid}`}
+                                    disabled={togglingSurfaceKey === `header:${pid}`}
+                                    title={inHeader ? "已显示在对话顶栏，点击隐藏" : "显示在对话顶栏"}
+                                    onClick={() => void handleTogglePluginHeader(p)}
+                                  >
+                                    顶栏
+                                  </button>
+                                )}
+                                {canToggleSplit && (
+                                  <button
+                                    type="button"
+                                    className={`ade-dir-ghost-toggle ${inSplitPane ? "active" : ""}`}
+                                    aria-pressed={inSplitPane}
+                                    data-testid={`plugin-split-toggle-${pid}`}
+                                    disabled={togglingSurfaceKey === `split:${pid}`}
+                                    title={inSplitPane ? "已开启右侧分栏打开能力，点击关闭" : "开启右侧分栏打开能力"}
+                                    onClick={() => void handleTogglePluginSplitPane(p)}
+                                  >
+                                    分栏
                                   </button>
                                 )}
                                 {uiCapable && isEnabled && (

@@ -29,6 +29,7 @@ import { PluginWidgetCard } from "../../components/PluginMiniWidget";
 import { HolidayComposerDecor } from "../../components/HolidaySnowLayer";
 import { ProjectPickerPopover } from "../../components/ProjectPickerPopover";
 import { SelectPopover } from "../../components/SelectPopover";
+import { OrchestratorProfileIcon } from "../../utils/orchestratorIcons";
 import type { StudioTab } from "../../stores/graphStore";
 import { resolveBubbleEnabled } from "../../stores/pluginUiStore";
 import { NO_PROJECT_ID, useWorkbenchStore } from "../../stores/workbenchStore";
@@ -89,10 +90,13 @@ export interface DailyHomeStageProps {
   effectiveWorktreePath?: string;
   permissionControl: React.ReactNode;
   connecting: boolean;
+  composerDraftKey?: string;
   composerDraft: string;
   setComposerDraft: React.Dispatch<React.SetStateAction<string>>;
   composerDraftChips?: ContextChip[];
   setComposerDraftChips?: React.Dispatch<React.SetStateAction<ContextChip[]>>;
+  composerDraftAttachments?: ChatAttachment[];
+  setComposerDraftAttachments?: React.Dispatch<React.SetStateAction<ChatAttachment[]>>;
   enrichedSlashCommands: SlashCommandDef[];
   onSlashCommand: (cmd: string, args: string, chips: ContextChip[]) => boolean | void | Promise<boolean | void>;
   onCreateAndSend: (
@@ -183,10 +187,13 @@ export const DailyHomeStage: React.FC<DailyHomeStageProps> = ({
   effectiveWorktreePath,
   permissionControl,
   connecting,
+  composerDraftKey,
   composerDraft,
   setComposerDraft,
   composerDraftChips,
   setComposerDraftChips,
+  composerDraftAttachments,
+  setComposerDraftAttachments,
   enrichedSlashCommands,
   onSlashCommand,
   onCreateAndSend,
@@ -268,40 +275,46 @@ export const DailyHomeStage: React.FC<DailyHomeStageProps> = ({
           </button>
         )}
 
-        {orchProfiles.length > 0 && (
-          <div
-            className="ade-opt-chip"
-            style={{ padding: "0 4px 0 8px" }}
-            title="选择多 ACP 模型编排模式"
-          >
-            <GitFork
-              size={12}
-              style={{ color: orchProfileId !== "single" ? "var(--accent)" : undefined }}
-            />
-            <SelectPopover
-              size="pill"
-              preferDirection={popoverDir}
-              minMenuWidth={280}
-              maxMenuWidth={380}
-              ariaLabel="选择模型编排模式"
-              style={{
-                border: "none",
-                background: "transparent",
-                boxShadow: "none",
-                height: 22,
-                padding: "0 4px",
-              }}
-              value={orchProfileId}
-              options={orchProfiles.map((p) => ({
-                value: p.id,
-                label: p.name,
-                shortLabel: p.name.replace(/[（(][^）)]*[）)]/g, "").trim() || p.name,
-                subtitle: p.description,
-              }))}
-              onChange={(val) => setOrchProfileId(val)}
-            />
-          </div>
-        )}
+        {orchProfiles.length > 0 && (() => {
+          const curProf = orchProfiles.find((p) => p.id === orchProfileId);
+          return (
+            <div
+              className="ade-opt-chip"
+              style={{ padding: "0 4px 0 8px" }}
+              title="选择多 ACP 模型编排模式"
+            >
+              <OrchestratorProfileIcon
+                icon={curProf?.icon}
+                mode={curProf?.mode}
+                size={12}
+                style={{ color: orchProfileId !== "single" ? "var(--accent)" : undefined }}
+              />
+              <SelectPopover
+                size="pill"
+                preferDirection={popoverDir}
+                minMenuWidth={280}
+                maxMenuWidth={380}
+                ariaLabel="选择模型编排模式"
+                style={{
+                  border: "none",
+                  background: "transparent",
+                  boxShadow: "none",
+                  height: 22,
+                  padding: "0 4px",
+                }}
+                value={orchProfileId}
+                options={orchProfiles.map((p) => ({
+                  value: p.id,
+                  label: p.name,
+                  shortLabel: p.name.replace(/[（(][^）)]*[）)]/g, "").trim() || p.name,
+                  subtitle: p.description,
+                  icon: <OrchestratorProfileIcon icon={p.icon} mode={p.mode} size={13} />,
+                }))}
+                onChange={(val) => setOrchProfileId(val)}
+              />
+            </div>
+          );
+        })()}
 
         {mcpServers.length > 0 && (
           <div ref={mcpPopoverRef} style={{ position: "relative" }}>
@@ -518,15 +531,19 @@ export const DailyHomeStage: React.FC<DailyHomeStageProps> = ({
       extraFooterLeft={permissionControl}
       turning={connecting}
       disabled={connecting}
+      draftKey={composerDraftKey}
       draftText={composerDraft}
       onDraftTextChange={setComposerDraft}
       draftChips={composerDraftChips}
       onDraftChipsChange={setComposerDraftChips}
+      draftAttachments={composerDraftAttachments}
+      onDraftAttachmentsChange={setComposerDraftAttachments}
       slashCommands={enrichedSlashCommands}
       onSlashCommand={onSlashCommand}
       onSend={(composed, raw, chips, attachments) => {
         setComposerDraft("");
         setComposerDraftChips?.([]);
+        setComposerDraftAttachments?.([]);
         void onCreateAndSend(composed, raw, chips, undefined, attachments);
       }}
       onStop={onStop}

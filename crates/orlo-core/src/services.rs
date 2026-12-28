@@ -404,7 +404,10 @@ pub fn cleanup_old_storage(data_dir: &str, days: u64) -> NativeCleanupReport {
         for entry in entries.flatten() {
             let p = entry.path();
             let name = entry.file_name().to_string_lossy().to_string();
-            if name == "logs" || name == "memory" || name == "worktrees" || name.starts_with('.') {
+            // Only completed run directories (`run_<ts>_<id>`) are eligible. Never touch
+            // persistent user assets such as `browser_profiles` (login sessions),
+            // `_attachments`, `swarm_boards`, `migration_backups`, `worktrees`, `logs`.
+            if !name.starts_with("run_") {
                 continue;
             }
             if let Ok(meta) = entry.metadata() {
@@ -417,6 +420,26 @@ pub fn cleanup_old_storage(data_dir: &str, days: u64) -> NativeCleanupReport {
                                 freed_bytes = freed_bytes.saturating_add(sz);
                             }
                         }
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Prune old embedded-browser screenshots (files only; never browser_profiles)
+    let captures_dir = runs_dir.join("browser_captures");
+    if let Ok(entries) = fs::read_dir(&captures_dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if !name.starts_with("cap_") || !name.ends_with(".png") {
+                continue;
+            }
+            if let Ok(meta) = entry.metadata() {
+                if meta.is_file() && meta.modified().map(|m| m < cutoff).unwrap_or(false) {
+                    let sz = meta.len();
+                    if fs::remove_file(entry.path()).is_ok() {
+                        removed_items += 1;
+                        freed_bytes = freed_bytes.saturating_add(sz);
                     }
                 }
             }

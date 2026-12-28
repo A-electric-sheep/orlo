@@ -59,6 +59,7 @@ async fn start_sandbox_server(prefix: &str) -> (PathBuf, ServerHandle, reqwest::
             web_dist_dir: None,
             acp_manager: None,
             supervisor: None,
+            embedded_browser: None,
         },
     )
     .await

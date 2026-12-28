@@ -1,4 +1,4 @@
-import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { Suspense, lazy, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { SelectPopover } from "./SelectPopover";
 import { MorphActionButton, type MorphButtonStatus } from "./MorphActionButton";
 import { ProjectPickerPopover } from "./ProjectPickerPopover";
@@ -9,7 +9,8 @@ import type { DiffFileDetail } from "./DiffReviewPane";
 import { formatDiffCommentsMarkdown, type DiffInlineComment } from "../utils/diffComments";
 import { WorktreeMergeModal } from "./WorktreeMergeModal";
 import { MarkdownSplitPane, type SplitMarkdownDoc } from "./MarkdownSplitPane";
-import { BackgroundTaskSplitPane } from "./BackgroundTaskSplitPane";
+import { BackgroundTaskSplitPane, type SplitConsoleTab } from "./BackgroundTaskSplitPane";
+import { PluginSplitPaneHost } from "./PluginSplitPaneHost";
 import { SubSessionView } from "./SubSessionView";
 import { TurnTraceGroup, groupMessagesForRender } from "./TurnTraceGroup";
 import type { CodePreviewTarget } from "./CodePreviewSplitPane";
@@ -89,16 +90,23 @@ import {
 import { HolidayComposerDecor } from "./HolidaySnowLayer";
 import { useGraphStore } from "../stores/graphStore";
 import { useRunStore } from "../stores/runStore";
-import { NO_PROJECT_ID, useWorkbenchStore } from "../stores/workbenchStore";
+import {
+  EMPTY_THREAD_DRAFT,
+  NO_PROJECT_ID,
+  resolveDraftKey,
+  useWorkbenchStore,
+} from "../stores/workbenchStore";
 import type {
   BackgroundTaskItem,
   ChatAttachment,
   DelegationItem,
   McpServerConfig,
   OrchestratorProfile,
+  PluginInfo,
   SupervisorMessage,
   SupervisorPermission,
   SupervisorSessionDetail,
+  SwarmBoardSummary,
 } from "../types";
 import {
   eventsToMessages,
@@ -116,9 +124,12 @@ import { PermissionApprovalCard } from "./PermissionApprovalCard";
 import { PluginDockBar, openPluginFloatingWindow } from "./PluginDockBar";
 import { PluginWidgetCard } from "./PluginMiniWidget";
 import {
+  computeRequestedSplitWidth,
   isPluginUiCapable,
   matchPluginForToolName,
   resolveBubbleEnabled,
+  resolveInitialPluginSplitWidth,
+  resolveSplitPaneEnabled,
   usePluginUiStore,
 } from "../stores/pluginUiStore";
 import { useWindowStore } from "../stores/windowStore";
@@ -158,6 +169,8 @@ function formatCompactAgo(iso?: string): string {
   const mi = String(d.getMinutes()).padStart(2, "0");
   return `${mm}-${dd} ${hh}:${mi}`;
 }
+
+const SPLIT_CHAT_MIN_PX = 300;
 
 export const DailyWorkbench: React.FC = () => {
   const overview = useRunStore((s) => s.overview);
@@ -345,7 +358,15 @@ export const DailyWorkbench: React.FC = () => {
   const [queueCollapsed, setQueueCollapsed] = useState(false);
   const [selectedBgTaskId, setSelectedBgTaskId] = useState<string | null>(null);
   const [bgTaskSplitOpen, setBgTaskSplitOpen] = useState(false);
+  const [bgSplitTab, setBgSplitTab] = useState<SplitConsoleTab>("tasks");
   const [bgTaskLayoutMode, setBgTaskLayoutMode] = useState<"split" | "full">("split");
+  const [pluginSplitLayoutMode, setPluginSplitLayoutMode] = useState<"split" | "full">("split");
+  const activeSplitPluginId = usePluginUiStore((s) => s.activeSplitPluginId);
+  const splitPluginLaunchParams = usePluginUiStore((s) => s.splitPluginLaunchParams);
+  const openPluginSplitPane = usePluginUiStore((s) => s.openPluginSplitPane);
+  const closePluginSplitPane = usePluginUiStore((s) => s.closePluginSplitPane);
+  const [swarmBoards, setSwarmBoards] = useState<SwarmBoardSummary[]>([]);
+  const [activeSwarmScopeId, setActiveSwarmScopeId] = useState<string | null>(null);
   const [diffComments, setDiffComments] = useState<DiffInlineComment[]>([]);
   const [stagingBusy, setStagingBusy] = useState(false);
   const [commitMsg, setCommitMsg] = useState("");
@@ -420,23 +441,25 @@ export const DailyWorkbench: React.FC = () => {
         (Boolean(selectedDiffPath) && diffLayoutMode === "split") ||
         (Boolean(selectedCanvasWfId) && canvasLayoutMode === "split") ||
         (Boolean(activeSplitDocId) && splitDocs.length > 0 && mdLayoutMode === "split") ||
-        (Boolean(previewFileTarget) && codePreviewLayoutMode === "split");
+        (Boolean(previewFileTarget) && codePreviewLayoutMode === "split") ||
+        (Boolean(activeSplitPluginId) && pluginSplitLayoutMode === "split") ||
+        (bgTaskSplitOpen && bgTaskLayoutMode === "split");
 
       const onMove = (ev: PointerEvent) => {
         const dx = ev.clientX - startX;
         if (target === "drawer") {
-          const minOthers = splitActive ? 260 + 280 : 320;
+          const minOthers = splitActive ? SPLIT_CHAT_MIN_PX + 280 : 320;
           const maxW = Math.min(680, Math.max(220, wsWidth - minOthers));
           latestW = Math.round(Math.min(maxW, Math.max(220, startW - dx)));
           setDrawerWidth(latestW);
           if (splitActive && splitPaneWidth !== null) {
-            const maxSplitForDrawer = Math.max(280, wsWidth - latestW - 260);
+            const maxSplitForDrawer = Math.max(280, wsWidth - latestW - SPLIT_CHAT_MIN_PX);
             if (splitPaneWidth > maxSplitForDrawer) {
               setSplitPaneWidth(Math.round(maxSplitForDrawer));
             }
           }
         } else {
-          const maxW = Math.max(280, wsWidth - curDrawerW - 260);
+          const maxW = Math.max(280, wsWidth - curDrawerW - SPLIT_CHAT_MIN_PX);
           latestW = Math.round(Math.min(maxW, Math.max(280, startW - dx)));
           setSplitPaneWidth(latestW);
         }
@@ -462,7 +485,19 @@ export const DailyWorkbench: React.FC = () => {
       window.addEventListener("pointerup", onUp);
       window.addEventListener("pointercancel", onUp);
     },
-    [drawerOpen, drawerWidth, splitPaneWidth, selectedDiffPath, diffLayoutMode, selectedCanvasWfId, canvasLayoutMode]
+    [
+      drawerOpen,
+      drawerWidth,
+      splitPaneWidth,
+      selectedDiffPath,
+      diffLayoutMode,
+      selectedCanvasWfId,
+      canvasLayoutMode,
+      activeSplitPluginId,
+      pluginSplitLayoutMode,
+      bgTaskSplitOpen,
+      bgTaskLayoutMode,
+    ]
   );
 
   useEffect(() => {
@@ -478,8 +513,64 @@ export const DailyWorkbench: React.FC = () => {
     return () => window.removeEventListener("keydown", onKey);
   }, [drawerOpen, setDrawerOpen]);
 
-  const [composerDraft, setComposerDraft] = useState("");
-  const [composerDraftChips, setComposerDraftChips] = useState<ContextChip[]>([]);
+  const activeDraftKey = resolveDraftKey(activeThreadId);
+  const activeDraft = useWorkbenchStore(
+    (s) => s.composerDrafts[activeDraftKey] ?? EMPTY_THREAD_DRAFT
+  );
+  const setThreadDraftText = useWorkbenchStore((s) => s.setThreadDraftText);
+  const setThreadDraftChips = useWorkbenchStore((s) => s.setThreadDraftChips);
+  const setThreadDraftAttachments = useWorkbenchStore((s) => s.setThreadDraftAttachments);
+  const clearThreadDraft = useWorkbenchStore((s) => s.clearThreadDraft);
+  const composerDraft = activeDraft.text;
+  const composerDraftChips = activeDraft.chips;
+  const composerDraftAttachments = activeDraft.attachments;
+  const setComposerDraft: React.Dispatch<React.SetStateAction<string>> = useCallback(
+    (next) => setThreadDraftText(activeDraftKey, next),
+    [activeDraftKey, setThreadDraftText]
+  );
+  const setComposerDraftChips: React.Dispatch<React.SetStateAction<ContextChip[]>> = useCallback(
+    (next) => setThreadDraftChips(activeDraftKey, next),
+    [activeDraftKey, setThreadDraftChips]
+  );
+  const setComposerDraftAttachments: React.Dispatch<React.SetStateAction<ChatAttachment[]>> =
+    useCallback(
+      (next) => setThreadDraftAttachments(activeDraftKey, next),
+      [activeDraftKey, setThreadDraftAttachments]
+    );
+  const pendingComposerChips = useWorkbenchStore((s) => s.pendingComposerChips);
+  const drainComposerChips = useWorkbenchStore((s) => s.drainComposerChips);
+  const registerComposerConsumer = useWorkbenchStore((s) => s.registerComposerConsumer);
+  useEffect(() => registerComposerConsumer(), [registerComposerConsumer]);
+
+  useEffect(() => {
+    if (pendingComposerChips.length === 0) return;
+    const incoming = drainComposerChips();
+    if (incoming.length === 0) return;
+    setComposerDraftChips((prev) => {
+      let next = [...prev];
+      for (const raw of incoming) {
+        const chip: ContextChip = {
+          id: raw.id,
+          kind: raw.kind === "file" || raw.kind === "code" ? raw.kind : "browser",
+          label: raw.label,
+          value: raw.value,
+          ...(raw.snippet !== undefined ? { snippet: raw.snippet } : {}),
+          ...(raw.language ? { language: raw.language } : {}),
+        };
+        const idx = next.findIndex((c) => c.id === chip.id);
+        if (idx >= 0) {
+          next[idx] = chip;
+        } else {
+          next.push(chip);
+        }
+      }
+      return next;
+    });
+    window.requestAnimationFrame(() => {
+      const ta = workspaceRef.current?.querySelector<HTMLTextAreaElement>("textarea.composer-textarea");
+      ta?.focus();
+    });
+  }, [pendingComposerChips, drainComposerChips, setComposerDraftChips]);
   const [loadingDiff, setLoadingDiff] = useState(false);
   const [newWtTask, setNewWtTask] = useState("");
   const [creatingWt, setCreatingWt] = useState(false);
@@ -885,6 +976,7 @@ export const DailyWorkbench: React.FC = () => {
       setActiveSplitDocId(null);
       setPreviewFileTarget(null);
       setBgTaskSplitOpen(false);
+      closePluginSplitPane();
       setSelectedDiffPath(relPath);
       setLoadingFileDiff(true);
       try {
@@ -910,6 +1002,7 @@ export const DailyWorkbench: React.FC = () => {
     setSelectedCanvasWfId(null);
     setPreviewFileTarget(null);
     setBgTaskSplitOpen(false);
+    closePluginSplitPane();
     setSplitDocs((prev) => {
       const exists = prev.some((d) => d.id === id);
       return exists
@@ -1194,6 +1287,7 @@ export const DailyWorkbench: React.FC = () => {
       setSelectedCanvasWfId(null);
       setActiveSplitDocId(null);
       setBgTaskSplitOpen(false);
+      closePluginSplitPane();
       setPreviewFileTarget({
         path: ce.detail.path,
         label: ce.detail.label || ce.detail.path,
@@ -1487,11 +1581,121 @@ export const DailyWorkbench: React.FC = () => {
       setSelectedCanvasWfId(null);
       setActiveSplitDocId(null);
       setPreviewFileTarget(null);
+      closePluginSplitPane();
       setOverviewOpen(false);
+      setBgSplitTab("tasks");
       setBgTaskSplitOpen(true);
       void refreshBgTasks();
     },
-    [commandBgTasks, selectedBgTaskId, refreshBgTasks]
+    [commandBgTasks, selectedBgTaskId, refreshBgTasks, closePluginSplitPane]
+  );
+
+  const refreshSwarmBoards = useCallback(async () => {
+    try {
+      const res = await api.listSwarmBoards();
+      const all = Array.isArray(res.boards) ? res.boards : [];
+      const matching = all.filter((b) => {
+        if (b.scope_id.startsWith("prog:") || b.scope_id.startsWith("prog_board:")) return false;
+        if (activeThreadId && b.parent_session_id === activeThreadId) return true;
+        if (!b.parent_session_id) return true;
+        return false;
+      });
+      matching.sort((a, b) => {
+        const aExact = activeThreadId && a.parent_session_id === activeThreadId ? 1 : 0;
+        const bExact = activeThreadId && b.parent_session_id === activeThreadId ? 1 : 0;
+        if (aExact !== bExact) return bExact - aExact;
+        return (b.board_started_ms || 0) - (a.board_started_ms || 0);
+      });
+      setSwarmBoards(matching);
+      setActiveSwarmScopeId((prev) => {
+        if (prev && matching.some((b) => b.scope_id === prev)) return prev;
+        return matching[0]?.scope_id || null;
+      });
+    } catch {
+      // ignore if backend does not support swarm boards yet
+    }
+  }, [activeThreadId]);
+
+  useEffect(() => {
+    void refreshSwarmBoards();
+  }, [refreshSwarmBoards]);
+
+  useEffect(() => {
+    let debounceId: number | null = null;
+    const onSwarmEvent = (ev: Event) => {
+      const evDetail = (ev as CustomEvent).detail || {};
+      const evScope = evDetail?.payload?.scope_id || evDetail?.scope_id;
+      const evParent = evDetail?.parent_session_id;
+      if (
+        typeof evScope === "string" &&
+        (evScope.startsWith("prog:") || evScope.startsWith("prog_board:"))
+      ) {
+        return;
+      }
+      if (activeThreadId && evParent && evParent !== activeThreadId) return;
+      if (debounceId !== null) window.clearTimeout(debounceId);
+      debounceId = window.setTimeout(() => {
+        debounceId = null;
+        void refreshSwarmBoards();
+        if (typeof evScope === "string" && evScope) {
+          setActiveSwarmScopeId((prev) => prev || evScope);
+        }
+      }, 150);
+    };
+    window.addEventListener("wf:swarm_board_event", onSwarmEvent);
+    return () => {
+      window.removeEventListener("wf:swarm_board_event", onSwarmEvent);
+      if (debounceId !== null) window.clearTimeout(debounceId);
+    };
+  }, [activeThreadId, refreshSwarmBoards]);
+
+  const activeOrchProfile = useMemo(
+    () => orchProfiles.find((p) => p.id === orchProfileId) || null,
+    [orchProfiles, orchProfileId]
+  );
+  const isSwarmBoardProfile = activeOrchProfile?.mode === "swarm_board";
+  const [replayHistoricalBoard, setReplayHistoricalBoard] = useState(false);
+
+  useEffect(() => {
+    setReplayHistoricalBoard(false);
+  }, [activeThreadId, orchProfileId]);
+
+  useEffect(() => {
+    if (
+      !isSwarmBoardProfile &&
+      !replayHistoricalBoard &&
+      (bgSplitTab === "graph" || bgSplitTab === "board" || bgSplitTab === "roster")
+    ) {
+      setBgSplitTab("overview");
+    }
+  }, [isSwarmBoardProfile, replayHistoricalBoard, bgSplitTab]);
+
+  const hasSwarmBoardContext =
+    swarmBoards.length > 0 || orchProfileId !== "single" || bgSplitTab !== "tasks";
+
+  const handleOpenSwarmBoard = useCallback(
+    (tab?: "overview" | "graph" | "board" | "roster", scopeId?: string) => {
+      if (scopeId) setActiveSwarmScopeId(scopeId);
+      const requestedTab =
+        tab || (isSwarmBoardProfile && swarmBoards.length > 0 ? "graph" : "overview");
+      const safeTab =
+        !isSwarmBoardProfile &&
+        !replayHistoricalBoard &&
+        (requestedTab === "graph" || requestedTab === "board" || requestedTab === "roster")
+          ? "overview"
+          : requestedTab;
+      setSelectedDiffPath(null);
+      setActiveDiffDetail(null);
+      setSelectedCanvasWfId(null);
+      setActiveSplitDocId(null);
+      setPreviewFileTarget(null);
+      closePluginSplitPane();
+      setOverviewOpen(false);
+      setBgSplitTab(safeTab);
+      setBgTaskSplitOpen(true);
+      void refreshSwarmBoards();
+    },
+    [isSwarmBoardProfile, replayHistoricalBoard, swarmBoards.length, refreshSwarmBoards, closePluginSplitPane]
   );
 
   const handleOpenSubSession = useCallback(
@@ -1582,6 +1786,13 @@ export const DailyWorkbench: React.FC = () => {
             (d) => d.parent_session_id === activeThreadId && d.status === "running"
           ).length
         : 0,
+    [delegations, activeThreadId]
+  );
+  const activeThreadDelegations = useMemo(
+    () =>
+      activeThreadId
+        ? delegations.filter((d) => d.parent_session_id === activeThreadId)
+        : [],
     [delegations, activeThreadId]
   );
   const queuedPromptCount = detail?.queued_prompts?.length || 0;
@@ -2462,6 +2673,32 @@ export const DailyWorkbench: React.FC = () => {
     />
   );
 
+  const activeSplitPlugin = useMemo<PluginInfo | null>(() => {
+    if (!activeSplitPluginId) return null;
+    const list = (overview?.plugins || []) as PluginInfo[];
+    const found = list.find((p) => (p.tool_id || p.id) === activeSplitPluginId) || null;
+    if (!found || !found.enabled || !resolveSplitPaneEnabled(found)) return null;
+    return found;
+  }, [activeSplitPluginId, overview?.plugins]);
+
+  useEffect(() => {
+    if (!activeSplitPluginId || !overview?.plugins) return;
+    if (!activeSplitPlugin) {
+      closePluginSplitPane();
+    }
+  }, [activeSplitPluginId, activeSplitPlugin, overview?.plugins, closePluginSplitPane]);
+
+  useEffect(() => {
+    if (!activeSplitPlugin) return;
+    setSelectedDiffPath(null);
+    setActiveDiffDetail(null);
+    setSelectedCanvasWfId(null);
+    setSplitDocs([]);
+    setActiveSplitDocId(null);
+    setPreviewFileTarget(null);
+    setBgTaskSplitOpen(false);
+  }, [activeSplitPlugin]);
+
   const activeSplitKey = selectedDiffPath
     ? `diff:${selectedDiffPath}`
     : selectedCanvasWfId
@@ -2470,6 +2707,8 @@ export const DailyWorkbench: React.FC = () => {
     ? `md:${activeSplitDocId}`
     : previewFileTarget
     ? `code:${previewFileTarget.path}:${previewFileTarget.lineTag || ""}`
+    : activeSplitPlugin
+    ? `plugin:${activeSplitPlugin.tool_id || activeSplitPlugin.id}`
     : bgTaskSplitOpen
     ? "bg-tasks"
     : "";
@@ -2479,10 +2718,105 @@ export const DailyWorkbench: React.FC = () => {
     (Boolean(selectedCanvasWfId) && canvasLayoutMode === "full") ||
     (Boolean(activeSplitDocId) && splitDocs.length > 0 && mdLayoutMode === "full") ||
     (Boolean(previewFileTarget) && codePreviewLayoutMode === "full") ||
+    (Boolean(activeSplitPlugin) && pluginSplitLayoutMode === "full") ||
     (bgTaskSplitOpen && bgTaskLayoutMode === "full");
 
   const hasAnySplitMounted = Boolean(activeSplitKey);
   const hasSplitPane = hasAnySplitMounted && !activeSplitIsFull && splitAnimPhase !== "closing";
+
+  const isSwarmPanelOpen =
+    bgTaskSplitOpen &&
+    splitAnimPhase !== "closing" &&
+    !selectedDiffPath &&
+    !selectedCanvasWfId &&
+    !(activeSplitDocId && splitDocs.length > 0) &&
+    !previewFileTarget &&
+    !activeSplitPlugin;
+
+  const splitAnimPhaseRef = useRef(splitAnimPhase);
+  splitAnimPhaseRef.current = splitAnimPhase;
+  const prevSplitLaunchParamsRef = useRef(splitPluginLaunchParams);
+  useEffect(() => {
+    const prevParams = prevSplitLaunchParamsRef.current;
+    prevSplitLaunchParamsRef.current = splitPluginLaunchParams;
+    if (
+      splitPluginLaunchParams &&
+      splitPluginLaunchParams !== prevParams &&
+      activeSplitPluginId &&
+      splitAnimPhaseRef.current === "closing"
+    ) {
+      cancelPendingSplitClose();
+      setSplitAnimPhase("open");
+    }
+  }, [splitPluginLaunchParams, activeSplitPluginId, cancelPendingSplitClose]);
+
+  const splitPaneWidthRef = useRef<number | null>(splitPaneWidth);
+  splitPaneWidthRef.current = splitPaneWidth;
+  const pluginSplitLayoutModeRef = useRef(pluginSplitLayoutMode);
+  pluginSplitLayoutModeRef.current = pluginSplitLayoutMode;
+  const drawerOpenRef = useRef(drawerOpen);
+  drawerOpenRef.current = drawerOpen;
+  const drawerWidthRef = useRef(drawerWidth);
+  drawerWidthRef.current = drawerWidth;
+
+  const handleRequestPluginSplitMinWidth = useCallback(
+    (minLogicalPx: number): boolean => {
+      if (pluginSplitLayoutModeRef.current === "full") return true;
+      const wsW =
+        workspaceRef.current?.clientWidth ||
+        Math.max(600, window.innerWidth - 240);
+      const curDrawerW = drawerOpenRef.current
+        ? drawerRef.current?.getBoundingClientRect().width || drawerWidthRef.current || 320
+        : 0;
+      const curStateW = splitPaneWidthRef.current ?? 0;
+      const currentMeasuredW =
+        splitHostRef.current?.getBoundingClientRect().width || curStateW;
+      const res = computeRequestedSplitWidth({
+        requestedPx: minLogicalPx,
+        currentPx: Math.max(curStateW, currentMeasuredW),
+        workspaceWidth: wsW,
+        drawerWidth: curDrawerW,
+        minChatPx: SPLIT_CHAT_MIN_PX,
+        maxPct: 0.76,
+        maxCapPx: 1200,
+      });
+      if (res.changed || curStateW < res.widthPx) {
+        splitPaneWidthRef.current = res.widthPx;
+        setSplitPaneWidth(res.widthPx);
+      }
+      return res.satisfied;
+    },
+    []
+  );
+
+  const activeSplitPluginKey = activeSplitPlugin
+    ? activeSplitPlugin.tool_id || activeSplitPlugin.id || ""
+    : "";
+  useLayoutEffect(() => {
+    if (!activeSplitPluginKey || !activeSplitPlugin) return;
+    setPluginSplitLayoutMode("split");
+    const defW = activeSplitPlugin.ui?.split_pane_default_width;
+    if (typeof defW !== "number" || !Number.isFinite(defW) || defW < 320) return;
+    const wsW =
+      workspaceRef.current?.clientWidth ||
+      Math.max(600, window.innerWidth - 240);
+    const curDrawerW = drawerOpen
+      ? drawerRef.current?.getBoundingClientRect().width || drawerWidth || 320
+      : 0;
+    const targetW = resolveInitialPluginSplitWidth({
+      defaultWidthPx: defW,
+      savedSplitWidthPx: splitPaneWidth,
+      workspaceWidth: wsW,
+      drawerWidth: curDrawerW,
+      minChatPx: SPLIT_CHAT_MIN_PX,
+      maxPct: 0.76,
+      maxCapPx: 1200,
+    });
+    if (splitPaneWidth === null || splitPaneWidth !== targetW) {
+      setSplitPaneWidth(targetW);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeSplitPluginKey]);
 
   useEffect(() => {
     const isNowActive = Boolean(activeSplitKey);
@@ -2635,6 +2969,41 @@ export const DailyWorkbench: React.FC = () => {
           activeSubSessionId={activeSubSessionId}
           onOpenSubSession={handleOpenSubSession}
           onStopDelegation={handleStopDelegation}
+          swarmBoardsCount={swarmBoards.length}
+          swarmBoardActiveCount={
+            swarmBoards.find((b) => b.scope_id === activeSwarmScopeId)?.member_count ||
+            swarmBoards[0]?.member_count ||
+            0
+          }
+          isSwarmProfile={isSwarmBoardProfile}
+          swarmBoardOpen={isSwarmPanelOpen}
+          onOpenSwarmBoard={(tab) => handleOpenSwarmBoard(tab)}
+          onCloseSwarmBoard={() =>
+            requestCloseSplitPane(() => setBgTaskSplitOpen(false), bgTaskLayoutMode === "full")
+          }
+          activePluginSplitId={
+            activeSplitPlugin &&
+            splitAnimPhase !== "closing" &&
+            !selectedDiffPath &&
+            !selectedCanvasWfId &&
+            !(activeSplitDocId && splitDocs.length > 0) &&
+            !previewFileTarget
+              ? activeSplitPlugin.tool_id || activeSplitPlugin.id || null
+              : null
+          }
+          onTogglePluginSplit={(plugin) => {
+            const pid = plugin.tool_id || plugin.id || "";
+            if (!pid) return;
+            if (activeSplitPluginId === pid) {
+              requestCloseSplitPane(
+                () => closePluginSplitPane(true),
+                pluginSplitLayoutMode === "full"
+              );
+            } else {
+              setPluginSplitLayoutMode("split");
+              openPluginSplitPane(pid);
+            }
+          }}
           showToast={showToast}
         />
 
@@ -2671,10 +3040,13 @@ export const DailyWorkbench: React.FC = () => {
             effectiveWorktreePath={effectiveWorktreePath}
             permissionControl={permissionControl}
             connecting={connecting}
+            composerDraftKey={activeDraftKey}
             composerDraft={composerDraft}
             setComposerDraft={setComposerDraft}
             composerDraftChips={composerDraftChips}
             setComposerDraftChips={setComposerDraftChips}
+            composerDraftAttachments={composerDraftAttachments}
+            setComposerDraftAttachments={setComposerDraftAttachments}
             enrichedSlashCommands={enrichedSlashCommands}
             onSlashCommand={handleSlashCommand}
             onCreateAndSend={handleCreateAndSend}
@@ -2897,6 +3269,29 @@ export const DailyWorkbench: React.FC = () => {
 
                         if (block.type === "trace") {
                           const isActiveTail = attachLiveToLastTrace && bIdx === blocks.length - 1;
+                          const nextBlk = blocks[bIdx + 1];
+                          const isTurnEnd =
+                            !nextBlk || nextBlk.type === "user" || nextBlk.type === "switch_group";
+                          const isEmptyCompletedTurn =
+                            !isActiveTail &&
+                            !block.hasFinalReply &&
+                            !block.wasCancelled &&
+                            isTurnEnd &&
+                            !(bIdx === blocks.length - 1 && (turning || connecting || showLiveAssistant));
+                          let retryPromptForTurn = "";
+                          if (isEmptyCompletedTurn) {
+                            for (let k = bIdx - 1; k >= 0; k -= 1) {
+                              const prevBlk = blocks[k];
+                              if (prevBlk.type === "user") {
+                                const parsedPrev = parseUserMessageContent(prevBlk.msg.content || "");
+                                retryPromptForTurn = (parsedPrev.body || prevBlk.msg.content || "").trim();
+                                break;
+                              }
+                            }
+                            if (!retryPromptForTurn && bIdx === blocks.length - 1) {
+                              retryPromptForTurn = lastUserPrompt.trim();
+                            }
+                          }
                           const matchedToolPlugins: typeof uiPlugins = [];
                           const seenToolPids = new Set<string>();
                           for (const it of block.items) {
@@ -2933,6 +3328,25 @@ export const DailyWorkbench: React.FC = () => {
                                 liveThought={isActiveTail ? thoughtBuf : ""}
                                 providerLabel={block.providerId || currentProviderId}
                               />
+                              {isEmptyCompletedTurn && (
+                                <div className="ade-empty-reply-notice" data-testid="empty-reply-notice">
+                                  <span className="ade-empty-reply-notice-text">
+                                    模型本轮未返回可见正文，可展开上方思考过程查看详情
+                                  </span>
+                                  {retryPromptForTurn && (
+                                    <button
+                                      type="button"
+                                      className="btn btn-xs btn-ghost"
+                                      onClick={() =>
+                                        void handleSendInThread(retryPromptForTurn, retryPromptForTurn, [])
+                                      }
+                                    >
+                                      <RotateCcw size={11} />
+                                      <span>重试</span>
+                                    </button>
+                                  )}
+                                </div>
+                              )}
                               {matchedToolPlugins.length > 0 && (
                                 <div className="ade-trace-plugin-widgets">
                                   {matchedToolPlugins.map((p) => {
@@ -3454,15 +3868,17 @@ export const DailyWorkbench: React.FC = () => {
                   allowQueueWhileTurning={Boolean(activeThreadId && isLive && !connecting)}
                   queuedCount={detail?.queued_count || 0}
                   disabled={connecting}
+                  draftKey={activeDraftKey}
                   draftText={composerDraft}
                   onDraftTextChange={setComposerDraft}
                   draftChips={composerDraftChips}
                   onDraftChipsChange={setComposerDraftChips}
+                  draftAttachments={composerDraftAttachments}
+                  onDraftAttachmentsChange={setComposerDraftAttachments}
                   slashCommands={enrichedSlashCommands}
                   onSlashCommand={handleSlashCommand}
                     onSend={(composed, raw, chips, attachments, busyMode) => {
-                      setComposerDraft("");
-                      setComposerDraftChips([]);
+                      clearThreadDraft(activeDraftKey);
                       void handleSendInThread(composed, raw, chips, attachments, busyMode);
                     }}
                     onStop={handleStop}
@@ -3684,15 +4100,75 @@ export const DailyWorkbench: React.FC = () => {
               </Suspense>
             )}
 
-            {bgTaskSplitOpen &&
+            {activeSplitPlugin &&
               !selectedDiffPath &&
               !selectedCanvasWfId &&
               !(activeSplitDocId && splitDocs.length > 0) &&
               !previewFileTarget && (
+                <PluginSplitPaneHost
+                  plugin={activeSplitPlugin}
+                  layoutMode={pluginSplitLayoutMode}
+                  aiTurning={turning}
+                  isClosing={splitAnimPhase === "closing"}
+                  onToggleLayout={() =>
+                    setPluginSplitLayoutMode((m) => (m === "split" ? "full" : "split"))
+                  }
+                  onClose={() =>
+                    requestCloseSplitPane(
+                      () => closePluginSplitPane(true),
+                      pluginSplitLayoutMode === "full"
+                    )
+                  }
+                  onOpenFloating={() => {
+                    const targetPlugin = activeSplitPlugin;
+                    closePluginSplitPane();
+                    openPluginFloatingWindow(targetPlugin);
+                  }}
+                  onRequestMinWidth={handleRequestPluginSplitMinWidth}
+                  onShowToast={showToast}
+                />
+              )}
+
+            {bgTaskSplitOpen &&
+              !selectedDiffPath &&
+              !selectedCanvasWfId &&
+              !(activeSplitDocId && splitDocs.length > 0) &&
+              !previewFileTarget &&
+              !activeSplitPlugin && (
                 <BackgroundTaskSplitPane
                   tasks={commandBgTasks}
                   activeTaskId={selectedBgTaskId}
                   layoutMode={bgTaskLayoutMode}
+                  activeConsoleTab={bgSplitTab}
+                  onChangeConsoleTab={setBgSplitTab}
+                  showSwarmTabs={hasSwarmBoardContext}
+                  isSwarmMode={isSwarmBoardProfile}
+                  replayHistoricalBoard={replayHistoricalBoard}
+                  onOpenHistoricalReplay={() => {
+                    setReplayHistoricalBoard(true);
+                    setBgSplitTab("graph");
+                  }}
+                  onExitHistoricalReplay={() => {
+                    setReplayHistoricalBoard(false);
+                    setBgSplitTab("overview");
+                  }}
+                  swarmScopeId={activeSwarmScopeId}
+                  swarmBoards={swarmBoards}
+                  swarmParentSessionId={activeThreadId}
+                  swarmProfileId={orchProfileId}
+                  activeOrchProfile={activeOrchProfile}
+                  delegations={activeThreadDelegations}
+                  swarmProjectId={activeProject?.id || null}
+                  swarmCwd={effectiveWorktreePath || activeProject?.path || null}
+                  onSelectSwarmScope={(nextScope) => {
+                    setActiveSwarmScopeId(nextScope);
+                    void refreshSwarmBoards();
+                  }}
+                  onOpenSwarmSubSession={(subSid) => {
+                    if (!subSid) return;
+                    setBgTaskSplitOpen(false);
+                    openSubSession(activeThreadId, subSid);
+                  }}
                   onSelectTask={setSelectedBgTaskId}
                   onStopTask={handleStopBgTask}
                   onRemoveTask={handleRemoveBgTask}

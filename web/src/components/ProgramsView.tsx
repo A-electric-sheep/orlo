@@ -6,12 +6,15 @@ import {
   ArrowUpRight,
   Check,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   FileDiff,
   Folder,
   FolderPlus,
   GitBranch,
   Layers,
   Loader2,
+  MessagesSquare,
   Play,
   Plus,
   RefreshCw,
@@ -33,6 +36,7 @@ import type {
 } from "../types";
 import { DiffReviewPane, type DiffFileDetail } from "./DiffReviewPane";
 import { SlidingIndicatorTrack } from "./SlidingIndicatorTrack";
+import { SwarmBoardPane } from "./SwarmBoardPane";
 
 const STATUS_BADGE: Record<string, { label: string; cls: string }> = {
   PLANNING: { label: "筹备中", cls: "badge-muted" },
@@ -110,6 +114,7 @@ export const ProgramsView: React.FC = () => {
   // L2 Unit Drill-down state
   const [selectedUnitId, setSelectedUnitId] = useState<string | null>(null);
   const [drillTab, setDrillTab] = useState<"slices" | "diff">("slices");
+  const [expandedBoardSlices, setExpandedBoardSlices] = useState<Record<string, boolean>>({});
   const [unitDiffFiles, setUnitDiffFiles] = useState<Array<{ path: string; status: string; additions: number; deletions: number }>>([]);
   const [loadingDiffFiles, setLoadingDiffFiles] = useState(false);
   const [activeDiffPath, setActiveDiffPath] = useState<string | null>(null);
@@ -662,7 +667,11 @@ export const ProgramsView: React.FC = () => {
                           </th>
                           <td className="ade-prog-col-secondary" data-label="访问模式">
                             <span className="ade-prog-mode-tag mono">
-                              {row.access_mode === "readonly" ? "只读隔离" : row.access_mode}
+                              {row.access_mode === "readonly"
+                                ? "只读隔离"
+                                : row.access_mode === "worktree"
+                                  ? "工作树可写"
+                                  : row.access_mode}
                             </span>
                           </td>
                           <td className="mono" data-label="任务进度" style={{ whiteSpace: "nowrap" }}>
@@ -916,19 +925,63 @@ export const ProgramsView: React.FC = () => {
                   <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
                     {selectedUnitSlices.map((sl) => {
                       const st = badgeFor(sl.status);
+                      const boardScopeId =
+                        typeof sl.output?.board_scope_id === "string"
+                          ? sl.output.board_scope_id.trim()
+                          : "";
+                      const isSwarmSlice = sl.kind === "swarm_board" || Boolean(boardScopeId);
+                      const isBoardExpanded = Boolean(expandedBoardSlices[sl.slice_id]);
                       return (
                         <div key={sl.slice_id} className="ade-prog-board-card">
                           <div className="ade-prog-section-head">
-                            <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                            <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
                               <span className={`badge ${st.cls}`}>{st.label}</span>
                               <strong style={{ fontSize: 12.5 }}>{sl.title}</strong>
-                              <span className="badge badge-muted mono">{sl.kind}</span>
+                              <span
+                                className={`badge ${isSwarmSlice ? "badge-violet" : "badge-muted mono"}`}
+                                title={sl.kind}
+                              >
+                                {sl.kind === "swarm_board" ? "异构蜂群" : sl.kind}
+                              </span>
+                              {isSwarmSlice &&
+                                (typeof sl.output?.member_count === "number" ||
+                                  typeof sl.output?.message_count === "number") && (
+                                  <span className="mono" style={{ fontSize: 11, color: "var(--text-subtle)" }}>
+                                    {typeof sl.output?.member_count === "number"
+                                      ? `${sl.output.member_count} 成员`
+                                      : ""}
+                                    {typeof sl.output?.message_count === "number"
+                                      ? ` · ${sl.output.message_count} 消息`
+                                      : ""}
+                                    {typeof sl.output?.wakeups_used === "number"
+                                      ? ` · ${sl.output.wakeups_used} 唤醒`
+                                      : ""}
+                                  </span>
+                                )}
                             </div>
-                            <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                            <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
                               {sl.duration_ms != null && (
                                 <span className="mono" style={{ fontSize: 11, color: "var(--text-subtle)" }}>
                                   {sl.duration_ms}ms
                                 </span>
+                              )}
+                              {isSwarmSlice && boardScopeId && (
+                                <button
+                                  type="button"
+                                  className={`btn btn-xs ${isBoardExpanded ? "btn-primary" : "btn-secondary"}`}
+                                  data-testid={`prog-slice-board-toggle-${sl.slice_id}`}
+                                  aria-expanded={isBoardExpanded}
+                                  onClick={() =>
+                                    setExpandedBoardSlices((prev) => ({
+                                      ...prev,
+                                      [sl.slice_id]: !prev[sl.slice_id],
+                                    }))
+                                  }
+                                >
+                                  <MessagesSquare size={12} />
+                                  <span>{isBoardExpanded ? "收起蜂群留言板" : "查看蜂群留言板复盘"}</span>
+                                  {isBoardExpanded ? <ChevronUp size={12} /> : <ChevronDown size={12} />}
+                                </button>
                               )}
                               {sl.run_id && (
                                 <button
@@ -958,6 +1011,14 @@ export const ProgramsView: React.FC = () => {
                           {sl.summary && (
                             <div style={{ fontSize: 12.5, color: "var(--text-secondary)" }}>
                               {sl.summary}
+                            </div>
+                          )}
+                          {isSwarmSlice && boardScopeId && isBoardExpanded && (
+                            <div
+                              className="ade-prog-swarm-replay"
+                              data-testid={`prog-slice-board-replay-${sl.slice_id}`}
+                            >
+                              <SwarmBoardPane scopeId={boardScopeId} readOnly />
                             </div>
                           )}
                         </div>

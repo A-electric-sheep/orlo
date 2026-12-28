@@ -352,7 +352,7 @@ async fn contract_07_mcp_stdio_all_19_tools_privacy_and_l2_guard() {
         .await
         .unwrap();
     let tools = list_res["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 25, "tools: {:?}", tools);
+    assert_eq!(tools.len(), 36, "tools: {:?}", tools);
     for req_batch in [
         "orlo_batch_search",
         "orlo_batch_read",
@@ -364,6 +364,17 @@ async fn contract_07_mcp_stdio_all_19_tools_privacy_and_l2_guard() {
         "orlo_acp_steer",
         "orlo_bg_run",
         "orlo_bg_tasks",
+        "orlo_board_spawn",
+        "orlo_board_read",
+        "orlo_board_post",
+        "orlo_browser_open",
+        "orlo_browser_tabs",
+        "orlo_browser_snapshot",
+        "orlo_browser_act",
+        "orlo_browser_eval",
+        "orlo_browser_console",
+        "orlo_browser_viewport",
+        "orlo_browser_screenshot",
     ] {
         assert!(
             tools.iter().any(|t| t["name"].as_str() == Some(req_batch)),

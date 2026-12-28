@@ -151,6 +151,13 @@ pub struct ServerConfig {
     pub web_dist_dir: Option<PathBuf>,
     pub acp_manager: Option<Arc<NativeAcpManager>>,
     pub supervisor: Option<Arc<SupervisorManager>>,
+    pub embedded_browser: Option<Arc<dyn orlo_core::embedded_browser::EmbeddedBrowserHost>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BrowserTokenScope {
+    ReadWrite,
+    ReadOnly,
 }
 
 #[derive(Clone)]
@@ -158,6 +165,8 @@ pub struct AppState {
     pub data_dir: PathBuf,
     pub web_dist_dir: PathBuf,
     pub access_token: String,
+    pub browser_rw_token: String,
+    pub browser_ro_token: String,
     pub local_port: u16,
     pub upstream: Arc<dyn UpstreamResolver>,
     pub http_client: reqwest::Client,
@@ -178,11 +187,14 @@ pub struct AppState {
     pub bg_tasks: Arc<orlo_core::background_tasks::BackgroundTaskManager>,
     pub usage_registry: Arc<UsageQuotaRegistry>,
     pub cli_probe_cache: Arc<StdMutex<Option<Value>>>,
+    pub embedded_browser: Option<Arc<dyn orlo_core::embedded_browser::EmbeddedBrowserHost>>,
 }
 
 pub struct ServerHandle {
     pub local_addr: SocketAddr,
     pub token: String,
+    pub browser_rw_token: String,
+    pub browser_ro_token: String,
     pub(crate) shutdown_tx: watch::Sender<bool>,
     pub(crate) task: tokio::task::JoinHandle<()>,
 }
@@ -300,14 +312,14 @@ pub(crate) fn percent_decode_simple(input: &str) -> String {
 
 pub(crate) async fn auth_middleware(
     State(state): State<AppState>,
-    req: Request,
+    mut req: Request,
     next: Next,
 ) -> Response {
+    let method = req.method().as_str().to_string();
     let path = req.uri().path().to_string();
     if req.method() == Method::OPTIONS
         || !path.starts_with("/api/")
         || path.starts_with("/api/webhooks/")
-        || state.access_token.is_empty()
     {
         return next.run(req).await;
     }
@@ -330,6 +342,47 @@ pub(crate) async fn auth_middleware(
         .unwrap_or_default();
     let provided = if !bearer.is_empty() { bearer } else { q_tok };
 
+    // Scoped ephemeral browser tokens (`orlob_rw_*` / `orlob_ro_*`) checked BEFORE empty-token fallback
+    if provided.starts_with(orlo_core::embedded_browser::BROWSER_RW_TOKEN_PREFIX)
+        || provided.starts_with(orlo_core::embedded_browser::BROWSER_RO_TOKEN_PREFIX)
+    {
+        if !state.browser_rw_token.is_empty()
+            && constant_time_eq(&provided, &state.browser_rw_token)
+        {
+            if !path.starts_with("/api/browser/") {
+                return structured_error(
+                    StatusCode::FORBIDDEN,
+                    "browser_scope_forbidden",
+                    "浏览器受限凭证仅限访问 /api/browser/* 接口",
+                );
+            }
+            req.extensions_mut().insert(BrowserTokenScope::ReadWrite);
+            return next.run(req).await;
+        }
+        if !state.browser_ro_token.is_empty()
+            && constant_time_eq(&provided, &state.browser_ro_token)
+        {
+            if !orlo_core::embedded_browser::is_browser_readonly_route_allowed(&method, &path) {
+                return structured_error(
+                    StatusCode::FORBIDDEN,
+                    "browser_readonly_forbidden",
+                    "只读浏览器凭证禁止执行写操作或访问非浏览器接口",
+                );
+            }
+            req.extensions_mut().insert(BrowserTokenScope::ReadOnly);
+            return next.run(req).await;
+        }
+        return structured_error(
+            StatusCode::UNAUTHORIZED,
+            "browser_unauthorized",
+            "浏览器凭证无效",
+        );
+    }
+
+    if state.access_token.is_empty() {
+        return next.run(req).await;
+    }
+
     if !provided.is_empty() && constant_time_eq(&provided, &state.access_token) {
         return next.run(req).await;
     }
@@ -340,7 +393,10 @@ pub(crate) async fn auth_middleware(
     // without leaking cookies or `?token=` query params across origins.
     if provided.is_empty() && !state.access_token.is_empty() {
         if let Some(frame_tok) = extract_plugin_frame_path_token(&path) {
-            if constant_time_eq(&frame_tok, &state.access_token) {
+            if !frame_tok.starts_with(orlo_core::embedded_browser::BROWSER_RW_TOKEN_PREFIX)
+                && !frame_tok.starts_with(orlo_core::embedded_browser::BROWSER_RO_TOKEN_PREFIX)
+                && constant_time_eq(&frame_tok, &state.access_token)
+            {
                 return next.run(req).await;
             }
         }

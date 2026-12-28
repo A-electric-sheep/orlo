@@ -279,4 +279,41 @@ describe("groupMessagesForRender (switch coalescing & historical provider attrib
     }
     assert.equal(blocks[2].type, "user");
   });
+
+  it("drops whitespace-only assistant messages and preserves full thinking duration via started_at or user timestamp fallback (orlo#12)", () => {
+    const msgs: SupervisorMessage[] = [
+      { id: 1, role: "user", kind: "text", content: "分析这个问题", created_at: "2026-12-28T14:36:37.000Z" },
+      {
+        id: 2,
+        role: "thought",
+        kind: "thought",
+        content: "deep reasoning...",
+        started_at: "2026-12-28T14:36:38.000Z",
+        created_at: "2026-12-28T14:37:13.000Z",
+      },
+      { id: 3, role: "assistant", kind: "text", content: "\n", created_at: "2026-12-28T14:37:14.000Z" },
+    ];
+    const blocks = groupMessagesForRender(msgs, "agy-acp", "unified");
+    assert.equal(blocks.length, 2);
+    assert.equal(blocks[1].type, "trace");
+    if (blocks[1].type === "trace") {
+      assert.equal(blocks[1].hasFinalReply, false);
+      assert.equal(blocks[1].startTs, "2026-12-28T14:36:38.000Z");
+      assert.equal(blocks[1].endTs, "2026-12-28T14:37:13.000Z");
+    }
+
+    const histMsgs: SupervisorMessage[] = [
+      { id: 10, role: "user", kind: "text", content: "历史问题", created_at: "2026-12-28T14:36:37.000Z" },
+      { id: 11, role: "thought", kind: "thought", content: "historical thought", created_at: "2026-12-28T14:37:13.000Z" },
+      { id: 12, role: "assistant", kind: "text", content: "  \n ", created_at: "2026-12-28T14:37:14.000Z" },
+    ];
+    const histBlocks = groupMessagesForRender(histMsgs, "agy-acp", "unified");
+    assert.equal(histBlocks.length, 2);
+    assert.equal(histBlocks[1].type, "trace");
+    if (histBlocks[1].type === "trace") {
+      assert.equal(histBlocks[1].hasFinalReply, false);
+      assert.equal(histBlocks[1].startTs, "2026-12-28T14:36:37.000Z");
+      assert.equal(histBlocks[1].endTs, "2026-12-28T14:37:13.000Z");
+    }
+  });
 });

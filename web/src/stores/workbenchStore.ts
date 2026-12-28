@@ -1,10 +1,55 @@
 import { create } from "zustand";
 import { api, appendAuthToken } from "../api/client";
-import type { DelegationItem, ProjectInfo, SupervisorSessionSummary } from "../types";
+import type { ContextChip } from "../components/AgentComposer";
+import type {
+  ChatAttachment,
+  ComposerContextChipInput,
+  DelegationItem,
+  ProjectInfo,
+  SupervisorSessionSummary,
+} from "../types";
 
 export type DrawerTab = "diff" | "actions";
 export type GuideModalTab = "current" | "all" | "shortcuts";
 export const NO_PROJECT_ID = "__none__";
+export const NEW_THREAD_DRAFT_KEY = "__new__";
+
+export interface ThreadComposerDraft {
+  text: string;
+  chips: ContextChip[];
+  attachments: ChatAttachment[];
+}
+
+export const EMPTY_THREAD_DRAFT: ThreadComposerDraft = Object.freeze({
+  text: "",
+  chips: [],
+  attachments: [],
+}) as ThreadComposerDraft;
+
+export function resolveDraftKey(threadId?: string | null): string {
+  const clean = typeof threadId === "string" ? threadId.trim() : "";
+  return clean || NEW_THREAD_DRAFT_KEY;
+}
+
+function isEmptyDraft(d: ThreadComposerDraft): boolean {
+  return !d.text && d.chips.length === 0 && d.attachments.length === 0;
+}
+
+function updateComposerDraftMap(
+  map: Record<string, ThreadComposerDraft>,
+  key: string,
+  updater: (cur: ThreadComposerDraft) => ThreadComposerDraft
+): Record<string, ThreadComposerDraft> {
+  const cur = map[key] || EMPTY_THREAD_DRAFT;
+  const next = updater(cur);
+  if (isEmptyDraft(next)) {
+    if (!(key in map)) return map;
+    const copy = { ...map };
+    delete copy[key];
+    return copy;
+  }
+  return { ...map, [key]: next };
+}
 
 interface PendingThreadDelete {
   thread: SupervisorSessionSummary;
@@ -26,6 +71,7 @@ function commitPendingThreadDelete(useKeepalive = false) {
     window.clearTimeout(pending.timerId);
   }
   const sid = pending.thread.session_id;
+  useWorkbenchStore.getState().pruneThreadDraft(sid);
   if (useKeepalive) {
     try {
       const url = appendAuthToken(`/api/threads/${encodeURIComponent(sid)}`);
@@ -98,8 +144,30 @@ interface WorkbenchState {
     | "auto_wf_read"
     | "ask_all";
   useWorktreeForNew: boolean;
+  composerDrafts: Record<string, ThreadComposerDraft>;
+  pendingComposerChips: Array<ComposerContextChipInput & { id: string }>;
+  /** Number of mounted composers that drain `pendingComposerChips` (e.g. DailyWorkbench). */
+  composerConsumerCount: number;
+  registerComposerConsumer: () => () => void;
+
+  setThreadDraftText: (
+    threadId: string | null | undefined,
+    next: string | ((prev: string) => string)
+  ) => void;
+  setThreadDraftChips: (
+    threadId: string | null | undefined,
+    next: ContextChip[] | ((prev: ContextChip[]) => ContextChip[])
+  ) => void;
+  setThreadDraftAttachments: (
+    threadId: string | null | undefined,
+    next: ChatAttachment[] | ((prev: ChatAttachment[]) => ChatAttachment[])
+  ) => void;
+  clearThreadDraft: (threadId: string | null | undefined) => void;
+  pruneThreadDraft: (sessionId: string) => void;
 
   refreshAll: () => Promise<void>;
+  enqueueComposerChip: (chip: ComposerContextChipInput) => string;
+  drainComposerChips: () => Array<ComposerContextChipInput & { id: string }>;
   refreshThreads: () => Promise<void>;
   refreshDelegations: () => Promise<void>;
   openSubSession: (parentSessionId: string | null, subSessionId: string) => void;
@@ -168,6 +236,100 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   preferredProviderId: "",
   preferredPermissionPolicy: "auto_safe_all",
   useWorktreeForNew: false,
+  composerDrafts: {},
+  pendingComposerChips: [],
+  composerConsumerCount: 0,
+  registerComposerConsumer: () => {
+    set((s) => ({ composerConsumerCount: s.composerConsumerCount + 1 }));
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      set((s) => ({ composerConsumerCount: Math.max(0, s.composerConsumerCount - 1) }));
+    };
+  },
+
+  setThreadDraftText: (threadId, next) => {
+    const key = resolveDraftKey(threadId);
+    set((s) => ({
+      composerDrafts: updateComposerDraftMap(s.composerDrafts, key, (cur) => ({
+        ...cur,
+        text: typeof next === "function" ? next(cur.text) : next,
+      })),
+    }));
+  },
+
+  setThreadDraftChips: (threadId, next) => {
+    const key = resolveDraftKey(threadId);
+    set((s) => ({
+      composerDrafts: updateComposerDraftMap(s.composerDrafts, key, (cur) => ({
+        ...cur,
+        chips: typeof next === "function" ? next(cur.chips) : next,
+      })),
+    }));
+  },
+
+  setThreadDraftAttachments: (threadId, next) => {
+    const key = resolveDraftKey(threadId);
+    set((s) => ({
+      composerDrafts: updateComposerDraftMap(s.composerDrafts, key, (cur) => ({
+        ...cur,
+        attachments: typeof next === "function" ? next(cur.attachments) : next,
+      })),
+    }));
+  },
+
+  clearThreadDraft: (threadId) => {
+    const key = resolveDraftKey(threadId);
+    set((s) => {
+      if (!(key in s.composerDrafts)) return s;
+      const copy = { ...s.composerDrafts };
+      delete copy[key];
+      return { composerDrafts: copy };
+    });
+  },
+
+  pruneThreadDraft: (sessionId) => {
+    const key = resolveDraftKey(sessionId);
+    if (key === NEW_THREAD_DRAFT_KEY) return;
+    set((s) => {
+      if (!(key in s.composerDrafts)) return s;
+      const copy = { ...s.composerDrafts };
+      delete copy[key];
+      return { composerDrafts: copy };
+    });
+  },
+
+  enqueueComposerChip: (chip) => {
+    const kind = chip.kind === "file" || chip.kind === "code" ? chip.kind : "browser";
+    const value = (chip.value || "").trim();
+    const label = (chip.label || value || "上下文引用").trim();
+    const id =
+      (chip.id || "").trim() || `${kind}:${value || label}:${Date.now()}`;
+    const normalized: ComposerContextChipInput & { id: string } = {
+      ...chip,
+      id,
+      kind,
+      label,
+      value: value || label,
+    };
+    set((s) => {
+      const exists = s.pendingComposerChips.some((c) => c.id === id);
+      return {
+        pendingComposerChips: exists
+          ? s.pendingComposerChips.map((c) => (c.id === id ? normalized : c))
+          : [...s.pendingComposerChips, normalized],
+      };
+    });
+    return id;
+  },
+
+  drainComposerChips: () => {
+    const cur = get().pendingComposerChips;
+    if (cur.length === 0) return [];
+    set({ pendingComposerChips: [] });
+    return cur;
+  },
 
   refreshAll: async () => {
     set({ loading: true });
@@ -351,11 +513,17 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
         const pinnedThreadIds = s.pinnedThreadIds.filter((id) => id !== sessionId);
         const archivedThreadIds = s.archivedThreadIds.filter((id) => id !== sessionId);
         saveThreadMeta(pinnedThreadIds, archivedThreadIds);
+        let composerDrafts = s.composerDrafts;
+        if (sessionId in s.composerDrafts) {
+          composerDrafts = { ...s.composerDrafts };
+          delete composerDrafts[sessionId];
+        }
         return {
           threads: s.threads.filter((t) => t.session_id !== sessionId),
           activeThreadId: s.activeThreadId === sessionId ? null : s.activeThreadId,
           pinnedThreadIds,
           archivedThreadIds,
+          composerDrafts,
         };
       });
       return true;

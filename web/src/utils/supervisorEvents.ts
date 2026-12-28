@@ -31,22 +31,30 @@ export function rawEventToMessage(ev: RawSupervisorEvent): SupervisorMessage | n
     };
   }
   if (kind === "assistant_message") {
+    const text = String(payload.text || "");
+    if (!text.trim()) return null;
     return {
       id: ev.seq,
       role: "assistant",
       kind: "text",
-      content: String(payload.text || ""),
+      content: text,
       created_at: ev.created_at,
       meta: payload,
     };
   }
   if (kind === "assistant_thought") {
+    const text = String(payload.text || "");
+    if (!text.trim()) return null;
     return {
       id: ev.seq,
       role: "thought",
       kind: "thought",
-      content: String(payload.text || ""),
+      content: text,
       created_at: ev.created_at,
+      started_at:
+        typeof payload.started_at === "string" && payload.started_at.trim()
+          ? payload.started_at
+          : undefined,
     };
   }
   if (kind === "tool_call" || kind === "tool_call_update") {

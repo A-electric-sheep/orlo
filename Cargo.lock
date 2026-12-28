@@ -2510,6 +2510,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "tokio",
+ "url",
  "uuid",
 ]
 
@@ -2528,7 +2529,10 @@ dependencies = [
  "tauri-plugin-shell",
  "tauri-plugin-single-instance",
  "tokio",
+ "url",
  "uuid",
+ "webview2-com",
+ "windows",
 ]
 
 [[package]]

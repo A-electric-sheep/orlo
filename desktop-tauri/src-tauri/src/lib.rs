@@ -1,3 +1,6 @@
+mod embedded_webview;
+mod native_dock;
+
 use orlo_core::acp::{self, AcpEventCallback, NativeAcpManager};
 use orlo_core::paths::resolve_initial_data_dir;
 use orlo_core::privacy::PrivacyGate;
@@ -48,13 +51,13 @@ fn inject_backend_endpoint(app: &AppHandle) {
         token: state.token.clone(),
         data_dir: state.data_dir.clone(),
     };
-    if let Some(win) = app.get_webview_window("main") {
+    if let Some(wv) = app.get_webview("main") {
         if let Ok(ep_json) = serde_json::to_string(&endpoint) {
             let js = format!(
                 "window.__ORLO_API_BASE__={0}.base_url;window.__ORLO_ACCESS_TOKEN__={0}.token;window.__onBackendReady&&window.__onBackendReady({0});",
                 ep_json
             );
-            let _ = win.eval(&js);
+            let _ = wv.eval(&js);
         }
     }
 }
@@ -75,7 +78,7 @@ fn load_theme_pref(app: &AppHandle) -> String {
             }
         }
     }
-    if let Some(win) = app.get_webview_window("main") {
+    if let Some(win) = app.get_window("main") {
         if let Ok(t) = win.theme() {
             return match t {
                 Theme::Dark => "dark".to_string(),
@@ -88,23 +91,23 @@ fn load_theme_pref(app: &AppHandle) -> String {
 
 fn apply_splash_theme(app: &AppHandle, theme: &str) {
     let target = app
-        .get_webview_window("splash")
-        .or_else(|| app.get_webview_window("main"));
-    if let Some(win) = target {
+        .get_webview("splash")
+        .or_else(|| app.get_webview("main"));
+    if let Some(wv) = target {
         let js = format!(
             "window.__setSplashTheme && window.__setSplashTheme({});",
             serde_json::to_string(theme).unwrap_or_else(|_| "\"light\"".to_string())
         );
-        let _ = win.eval(&js);
+        let _ = wv.eval(&js);
     }
 }
 
 fn reveal_main_and_close_splash(app: &AppHandle) {
-    if let Some(main_win) = app.get_webview_window("main") {
+    if let Some(main_win) = app.get_window("main") {
         let _ = main_win.show();
         let _ = main_win.set_focus();
     }
-    if let Some(splash_win) = app.get_webview_window("splash") {
+    if let Some(splash_win) = app.get_window("splash") {
         let _ = splash_win.close();
     }
 }
@@ -226,14 +229,16 @@ fn save_theme_pref(app: AppHandle, theme: String) -> bool {
 
 #[tauri::command]
 fn window_start_dragging(app: AppHandle) {
-    if let Some(win) = app.get_webview_window("main") {
+    if let Some(win) = app.get_window("main") {
         let _ = win.start_dragging();
     }
 }
 
 #[tauri::command]
 fn window_minimize(app: AppHandle) {
-    if let Some(win) = app.get_webview_window("main") {
+    native_dock::hide_for_host_minimize(&app);
+    embedded_webview::hide_for_host_minimize(&app);
+    if let Some(win) = app.get_window("main") {
         let _ = win.minimize();
     }
     std::thread::spawn(move || {
@@ -243,7 +248,7 @@ fn window_minimize(app: AppHandle) {
 
 #[tauri::command]
 fn window_toggle_maximize(app: AppHandle) -> bool {
-    if let Some(win) = app.get_webview_window("main") {
+    if let Some(win) = app.get_window("main") {
         let is_max = win.is_maximized().unwrap_or(false);
         if is_max {
             let _ = win.unmaximize();
@@ -586,7 +591,9 @@ async fn native_execute_graph_dag(
 
 #[tauri::command]
 fn window_close(app: AppHandle) {
-    if let Some(win) = app.get_webview_window("main") {
+    native_dock::hide_for_host_minimize(&app);
+    embedded_webview::hide_for_host_minimize(&app);
+    if let Some(win) = app.get_window("main") {
         let _ = win.hide();
     }
     std::thread::spawn(move || {
@@ -594,9 +601,467 @@ fn window_close(app: AppHandle) {
     });
 }
 
+// NOTE: every native_window_dock_* command is `async` and runs its Win32 work via
+// `native_dock::run_serialized` (blocking pool + global op lock). Synchronous Tauri commands
+// execute on the UI thread, and cross-process window calls on the docked (owned) external
+// window could otherwise freeze the whole app.
+#[tauri::command]
+async fn native_window_dock_probe(
+    app: AppHandle,
+    plugin_id: String,
+) -> Result<native_dock::NativeWindowDockStatus, String> {
+    let dir = resolved_data_path(&app);
+    native_dock::run_serialized(move || native_dock::probe_status(&app, &dir, &plugin_id)).await?
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+async fn native_window_dock_attach(
+    app: AppHandle,
+    plugin_id: String,
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+    viewport_width: Option<f64>,
+    viewport_height: Option<f64>,
+    launch_if_needed: Option<bool>,
+    locked: Option<bool>,
+) -> Result<native_dock::NativeWindowDockStatus, String> {
+    let dir = resolved_data_path(&app);
+    let rect = native_dock::LogicalRect {
+        x,
+        y,
+        width,
+        height,
+        viewport_width,
+        viewport_height,
+    };
+    native_dock::attach_and_dock(
+        app,
+        dir,
+        plugin_id,
+        rect,
+        launch_if_needed.unwrap_or(true),
+        locked.unwrap_or(false),
+    )
+    .await
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+async fn native_window_dock_sync(
+    app: AppHandle,
+    plugin_id: String,
+    x: Option<f64>,
+    y: Option<f64>,
+    width: Option<f64>,
+    height: Option<f64>,
+    viewport_width: Option<f64>,
+    viewport_height: Option<f64>,
+    visible: bool,
+) -> Result<native_dock::NativeWindowDockStatus, String> {
+    let dir = resolved_data_path(&app);
+    let rect = match (x, y, width, height) {
+        (Some(x), Some(y), Some(width), Some(height)) => Some(native_dock::LogicalRect {
+            x,
+            y,
+            width,
+            height,
+            viewport_width,
+            viewport_height,
+        }),
+        _ => None,
+    };
+    native_dock::run_serialized(move || {
+        native_dock::sync_bounds(&app, &dir, &plugin_id, rect, visible)
+    })
+    .await?
+}
+
+#[tauri::command]
+async fn native_window_dock_set_locked(
+    app: AppHandle,
+    plugin_id: String,
+    locked: bool,
+) -> Result<native_dock::NativeWindowDockStatus, String> {
+    let dir = resolved_data_path(&app);
+    native_dock::run_serialized(move || native_dock::set_locked(&app, &dir, &plugin_id, locked))
+        .await?
+}
+
+#[tauri::command]
+async fn native_window_dock_detach(
+    app: AppHandle,
+    plugin_id: Option<String>,
+    restore_focus: Option<bool>,
+    hide_target: Option<bool>,
+) -> Result<native_dock::NativeWindowDockStatus, String> {
+    let dir = resolved_data_path(&app);
+    native_dock::run_serialized(move || {
+        native_dock::detach(
+            &app,
+            &dir,
+            plugin_id.as_deref(),
+            restore_focus.unwrap_or(true),
+            hide_target.unwrap_or(false),
+            true,
+        )
+    })
+    .await?
+}
+
+#[tauri::command]
+async fn native_window_dock_ensure_host_fit(
+    app: AppHandle,
+    plugin_id: String,
+    extra_width_logical: f64,
+    viewport_width: Option<f64>,
+) -> Result<native_dock::NativeHostFitResult, String> {
+    let dir = resolved_data_path(&app);
+    native_dock::run_serialized(move || {
+        native_dock::ensure_host_fit(&app, &dir, &plugin_id, extra_width_logical, viewport_width)
+    })
+    .await?
+}
+
+fn require_embedded_mgr(
+    app: &AppHandle,
+    plugin_id: &str,
+) -> Result<Arc<embedded_webview::EmbeddedWebviewManager>, String> {
+    let mgr = app
+        .try_state::<Arc<embedded_webview::EmbeddedWebviewManager>>()
+        .map(|s| Arc::clone(&*s))
+        .ok_or_else(|| "内置浏览器服务尚未就绪".to_string())?;
+    mgr.validate_plugin(plugin_id)?;
+    Ok(mgr)
+}
+
+#[tauri::command]
+fn embedded_webview_status(
+    app: AppHandle,
+    plugin_id: String,
+) -> Result<embedded_webview::EmbeddedWebviewState, String> {
+    let mgr = require_embedded_mgr(&app, &plugin_id)?;
+    Ok(mgr.status_snapshot())
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+async fn embedded_webview_open_tab(
+    app: AppHandle,
+    plugin_id: String,
+    space: Option<String>,
+    url: Option<String>,
+    x: Option<f64>,
+    y: Option<f64>,
+    width: Option<f64>,
+    height: Option<f64>,
+    viewport_width: Option<f64>,
+    viewport_height: Option<f64>,
+    activate: Option<bool>,
+) -> Result<embedded_webview::EmbeddedWebviewState, String> {
+    let mgr = require_embedded_mgr(&app, &plugin_id)?;
+    let rect = match (x, y, width, height) {
+        (Some(x), Some(y), Some(width), Some(height)) => Some(native_dock::LogicalRect {
+            x,
+            y,
+            width,
+            height,
+            viewport_width,
+            viewport_height,
+        }),
+        _ => None,
+    };
+    mgr.open_tab(space, url, rect, activate.unwrap_or(true), true)
+        .await
+}
+
+#[tauri::command]
+fn embedded_webview_switch_tab(
+    app: AppHandle,
+    plugin_id: String,
+    tab_id: String,
+) -> Result<embedded_webview::EmbeddedWebviewState, String> {
+    let mgr = require_embedded_mgr(&app, &plugin_id)?;
+    mgr.switch_tab(&tab_id)
+}
+
+#[tauri::command]
+fn embedded_webview_close_tab(
+    app: AppHandle,
+    plugin_id: String,
+    tab_id: String,
+) -> Result<embedded_webview::EmbeddedWebviewState, String> {
+    let mgr = require_embedded_mgr(&app, &plugin_id)?;
+    mgr.close_tab(&tab_id)
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+async fn embedded_webview_switch_space(
+    app: AppHandle,
+    plugin_id: String,
+    space: String,
+    url: Option<String>,
+    x: Option<f64>,
+    y: Option<f64>,
+    width: Option<f64>,
+    height: Option<f64>,
+    viewport_width: Option<f64>,
+    viewport_height: Option<f64>,
+) -> Result<embedded_webview::EmbeddedWebviewState, String> {
+    let mgr = require_embedded_mgr(&app, &plugin_id)?;
+    let rect = match (x, y, width, height) {
+        (Some(x), Some(y), Some(width), Some(height)) => Some(native_dock::LogicalRect {
+            x,
+            y,
+            width,
+            height,
+            viewport_width,
+            viewport_height,
+        }),
+        _ => None,
+    };
+    mgr.switch_space(&space, url, rect).await
+}
+
+#[tauri::command]
+async fn embedded_webview_navigate(
+    app: AppHandle,
+    plugin_id: String,
+    tab_id: Option<String>,
+    url: String,
+) -> Result<embedded_webview::EmbeddedWebviewState, String> {
+    let mgr = require_embedded_mgr(&app, &plugin_id)?;
+    mgr.navigate(tab_id.as_deref(), &url).await
+}
+
+#[tauri::command]
+async fn embedded_webview_history(
+    app: AppHandle,
+    plugin_id: String,
+    tab_id: Option<String>,
+    direction: String,
+) -> Result<embedded_webview::EmbeddedWebviewState, String> {
+    let mgr = require_embedded_mgr(&app, &plugin_id)?;
+    mgr.history(tab_id.as_deref(), &direction).await
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+async fn embedded_webview_sync_bounds(
+    app: AppHandle,
+    plugin_id: String,
+    x: Option<f64>,
+    y: Option<f64>,
+    width: Option<f64>,
+    height: Option<f64>,
+    viewport_width: Option<f64>,
+    viewport_height: Option<f64>,
+    visible: bool,
+) -> Result<embedded_webview::EmbeddedWebviewState, String> {
+    let mgr = require_embedded_mgr(&app, &plugin_id)?;
+    let rect = match (x, y, width, height) {
+        (Some(x), Some(y), Some(width), Some(height)) => Some(native_dock::LogicalRect {
+            x,
+            y,
+            width,
+            height,
+            viewport_width,
+            viewport_height,
+        }),
+        _ => None,
+    };
+    Ok(mgr.sync_bounds(rect, visible))
+}
+
+#[tauri::command]
+async fn embedded_webview_set_locked(
+    app: AppHandle,
+    plugin_id: String,
+    locked: bool,
+) -> Result<embedded_webview::EmbeddedWebviewState, String> {
+    let mgr = require_embedded_mgr(&app, &plugin_id)?;
+    mgr.set_locked(locked).await
+}
+
+#[tauri::command]
+fn embedded_webview_hide_all(
+    app: AppHandle,
+    plugin_id: String,
+) -> Result<embedded_webview::EmbeddedWebviewState, String> {
+    if !embedded_webview::is_valid_plugin_id(&plugin_id) {
+        return Err(format!("非法的插件 ID 或保留核心引擎: {}", plugin_id));
+    }
+    let mgr = app
+        .try_state::<Arc<embedded_webview::EmbeddedWebviewManager>>()
+        .map(|s| Arc::clone(&*s))
+        .ok_or_else(|| "内置浏览器服务尚未就绪".to_string())?;
+    mgr.hide_all_internal();
+    Ok(mgr.status_snapshot())
+}
+
+#[tauri::command]
+async fn embedded_webview_snapshot(
+    app: AppHandle,
+    plugin_id: String,
+    tab_id: Option<String>,
+    max_chars: Option<usize>,
+    include_ax_tree: Option<bool>,
+    som: Option<bool>,
+) -> Result<serde_json::Value, String> {
+    let mgr = require_embedded_mgr(&app, &plugin_id)?;
+    mgr.snapshot(orlo_core::embedded_browser::BrowserSnapshotReq {
+        tab_id,
+        max_chars,
+        include_ax_tree,
+        som,
+    })
+    .await
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+async fn embedded_webview_act(
+    app: AppHandle,
+    plugin_id: String,
+    tab_id: Option<String>,
+    action: String,
+    target_ref: Option<String>,
+    selector: Option<String>,
+    text: Option<String>,
+    key: Option<String>,
+    x: Option<f64>,
+    y: Option<f64>,
+    delta_y: Option<f64>,
+    timeout_ms: Option<u64>,
+) -> Result<serde_json::Value, String> {
+    let mgr = require_embedded_mgr(&app, &plugin_id)?;
+    mgr.act(orlo_core::embedded_browser::BrowserActReq {
+        tab_id,
+        action,
+        target_ref,
+        selector,
+        text,
+        key,
+        x,
+        y,
+        delta_y,
+        timeout_ms,
+        ..Default::default()
+    })
+    .await
+}
+
+#[tauri::command]
+async fn embedded_webview_eval(
+    app: AppHandle,
+    plugin_id: String,
+    tab_id: Option<String>,
+    script: String,
+) -> Result<serde_json::Value, String> {
+    let mgr = require_embedded_mgr(&app, &plugin_id)?;
+    mgr.eval(tab_id.as_deref(), &script).await
+}
+
+#[tauri::command]
+async fn embedded_webview_console(
+    app: AppHandle,
+    plugin_id: String,
+    tab_id: Option<String>,
+    clear: Option<bool>,
+) -> Result<serde_json::Value, String> {
+    let mgr = require_embedded_mgr(&app, &plugin_id)?;
+    mgr.console(tab_id.as_deref(), clear.unwrap_or(false)).await
+}
+
+#[tauri::command]
+async fn embedded_webview_set_viewport(
+    app: AppHandle,
+    plugin_id: String,
+    tab_id: Option<String>,
+    mode: Option<String>,
+    width: Option<u32>,
+    height: Option<u32>,
+    device_scale_factor: Option<f64>,
+    mobile: Option<bool>,
+    auto_fit: Option<bool>,
+    reset: Option<bool>,
+) -> Result<embedded_webview::EmbeddedWebviewState, String> {
+    let mgr = require_embedded_mgr(&app, &plugin_id)?;
+    mgr.set_viewport(orlo_core::embedded_browser::BrowserSetViewportReq {
+        tab_id,
+        mode,
+        width,
+        height,
+        device_scale_factor,
+        mobile,
+        auto_fit,
+        reset,
+    })
+    .await
+}
+
+#[tauri::command]
+async fn embedded_webview_screenshot(
+    app: AppHandle,
+    plugin_id: String,
+    tab_id: Option<String>,
+    width: Option<u32>,
+    height: Option<u32>,
+    device_scale_factor: Option<f64>,
+    mobile: Option<bool>,
+    full_page: Option<bool>,
+    som: Option<bool>,
+) -> Result<serde_json::Value, String> {
+    let mgr = require_embedded_mgr(&app, &plugin_id)?;
+    mgr.screenshot(orlo_core::embedded_browser::BrowserScreenshotReq {
+        tab_id,
+        width,
+        height,
+        device_scale_factor,
+        mobile,
+        full_page,
+        som,
+    })
+    .await
+}
+
+#[tauri::command]
+async fn embedded_webview_picker(
+    app: AppHandle,
+    plugin_id: String,
+    tab_id: Option<String>,
+    active: bool,
+) -> Result<embedded_webview::EmbeddedWebviewState, String> {
+    let mgr = require_embedded_mgr(&app, &plugin_id)?;
+    mgr.set_picker(tab_id.as_deref(), active).await
+}
+
+#[tauri::command]
+async fn embedded_webview_poll_picked(
+    app: AppHandle,
+    plugin_id: String,
+    tab_id: Option<String>,
+) -> Result<serde_json::Value, String> {
+    let mgr = require_embedded_mgr(&app, &plugin_id)?;
+    mgr.poll_picked(tab_id.as_deref()).await
+}
+
+#[tauri::command]
+async fn embedded_webview_devtools(
+    app: AppHandle,
+    plugin_id: String,
+    tab_id: Option<String>,
+) -> Result<serde_json::Value, String> {
+    let mgr = require_embedded_mgr(&app, &plugin_id)?;
+    mgr.open_devtools(tab_id.as_deref()).await
+}
+
 #[tauri::command]
 fn is_frameless_window(app: AppHandle) -> bool {
-    if let Some(win) = app.get_webview_window("main") {
+    if let Some(win) = app.get_window("main") {
         return !win.is_decorated().unwrap_or(true);
     }
     false
@@ -624,6 +1089,25 @@ pub fn run() {
 
     let app = tauri::Builder::default()
         .on_window_event(|window, event| {
+            if window.label() == "main" {
+                match event {
+                    WindowEvent::Moved(_)
+                    | WindowEvent::Resized(_)
+                    | WindowEvent::ScaleFactorChanged { .. } => {
+                        native_dock::resync_current_bounds_async(window.app_handle());
+                        embedded_webview::resync_current_bounds(window.app_handle());
+                    }
+                    WindowEvent::Focused(true) => {
+                        native_dock::resync_current_bounds_async(window.app_handle());
+                        embedded_webview::resync_current_bounds(window.app_handle());
+                    }
+                    WindowEvent::Destroyed => {
+                        native_dock::detach_all(window.app_handle(), false, false);
+                        embedded_webview::hide_all_for_host(window.app_handle());
+                    }
+                    _ => {}
+                }
+            }
             if let WindowEvent::DragDrop(ev) = event {
                 let payload = match ev {
                     DragDropEvent::Enter { paths, position } => {
@@ -662,7 +1146,7 @@ pub fn run() {
                     }
                     _ => return,
                 };
-                if let Some(wv) = window.app_handle().get_webview_window(window.label()) {
+                if let Some(wv) = window.app_handle().get_webview(window.label()) {
                     if let Ok(js_payload) = serde_json::to_string(&payload) {
                         let script = format!(
                             "window.dispatchEvent(new CustomEvent('wf:native-drag',{{detail:{}}}));",
@@ -677,14 +1161,22 @@ pub fn run() {
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
-            if let Some(win) = app.get_webview_window("main") {
+            if let Some(win) = app.get_window("main") {
                 let _ = win.unminimize();
                 let _ = win.show();
                 let _ = win.set_focus();
+                native_dock::resync_current_bounds_async(app);
+                embedded_webview::resync_current_bounds(app);
             }
         }))
         .manage(acp_mgr.clone())
-        .invoke_handler(tauri::generate_handler![
+        .manage(native_dock::NativeDockState::default())
+        // Only the primary Studio webview (`main`) may invoke app commands. Embedded browser
+        // child webviews (`emb_*`) must never reach privileged IPC such as
+        // `get_backend_endpoint` (master token) or `native_execute_graph_dag`.
+        .invoke_handler({
+            let inner: Box<dyn Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Send + Sync> =
+                Box::new(tauri::generate_handler![
             pick_directory,
             pick_file,
             open_data_dir,
@@ -698,6 +1190,31 @@ pub fn run() {
             app_ready,
             get_backend_endpoint,
             trim_memory,
+            native_window_dock_probe,
+            native_window_dock_attach,
+            native_window_dock_sync,
+            native_window_dock_set_locked,
+            native_window_dock_detach,
+            native_window_dock_ensure_host_fit,
+            embedded_webview_status,
+            embedded_webview_open_tab,
+            embedded_webview_switch_tab,
+            embedded_webview_close_tab,
+            embedded_webview_switch_space,
+            embedded_webview_navigate,
+            embedded_webview_history,
+            embedded_webview_sync_bounds,
+            embedded_webview_set_locked,
+            embedded_webview_hide_all,
+            embedded_webview_snapshot,
+            embedded_webview_act,
+            embedded_webview_eval,
+            embedded_webview_console,
+            embedded_webview_set_viewport,
+            embedded_webview_screenshot,
+            embedded_webview_picker,
+            embedded_webview_poll_picked,
+            embedded_webview_devtools,
             native_perf_stats,
             native_storage_cleanup,
             native_fs_browse,
@@ -728,8 +1245,19 @@ pub fn run() {
             native_clear_logs,
             native_get_overview,
             native_execute_graph_dag
-        ])
+            ]);
+            move |invoke: tauri::ipc::Invoke<tauri::Wry>| {
+                if invoke.message.webview_ref().label() != "main" {
+                    invoke
+                        .resolver
+                        .reject("forbidden: app commands are restricted to the main Studio webview");
+                    return true;
+                }
+                inner(invoke)
+            }
+        })
         .setup(move |app| {
+            native_dock::register_main_owner_hwnd(app.handle());
             let initial_theme = load_theme_pref(app.handle());
             apply_splash_theme(app.handle(), &initial_theme);
 
@@ -750,6 +1278,12 @@ pub fn run() {
                 supervisor: supervisor.clone(),
                 server_handle: server_handle_slot.clone(),
             });
+            let emb_mgr = embedded_webview::EmbeddedWebviewManager::new(
+                app.handle().clone(),
+                data_dir.clone(),
+                Some(bound_addr.port()),
+            );
+            app.manage(emb_mgr.clone());
             let upstream = Arc::new(StaticUpstream(None));
             let server_cfg = ServerConfig {
                 data_dir,
@@ -758,6 +1292,7 @@ pub fn run() {
                 web_dist_dir: None,
                 acp_manager: Some(acp_mgr.clone()),
                 supervisor: Some(supervisor),
+                embedded_browser: Some(emb_mgr),
             };
             tauri::async_runtime::spawn(async move {
                 match start_on_listener(std_listener, server_cfg).await {
@@ -791,19 +1326,23 @@ pub fn run() {
                     } = event
                     {
                         let app = tray.app_handle();
-                        if let Some(win) = app.get_webview_window("main") {
+                        if let Some(win) = app.get_window("main") {
                             let _ = win.unminimize();
                             let _ = win.show();
                             let _ = win.set_focus();
+                            native_dock::resync_current_bounds_async(app);
+                            embedded_webview::resync_current_bounds(app);
                         }
                     }
                 })
                 .on_menu_event(|app, event| match event.id.as_ref() {
                     "open" => {
-                        if let Some(win) = app.get_webview_window("main") {
+                        if let Some(win) = app.get_window("main") {
                             let _ = win.unminimize();
                             let _ = win.show();
                             let _ = win.set_focus();
+                            native_dock::resync_current_bounds_async(app);
+                            embedded_webview::resync_current_bounds(app);
                         }
                     }
                     "quit" => {
@@ -824,6 +1363,7 @@ pub fn run() {
 
     app.run(|app_handle, event| {
         if matches!(event, RunEvent::Exit | RunEvent::ExitRequested { .. }) {
+            native_dock::detach_all(app_handle, false, false);
             if let Some(st) = app_handle.try_state::<AppBackendState>() {
                 if let Ok(mut guard) = st.server_handle.lock() {
                     if let Some(handle) = guard.take() {

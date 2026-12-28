@@ -423,13 +423,14 @@ impl PrivacyGate {
     fn sanitize_json_acc(
         &self,
         value: &Value,
+        max_string_chars: usize,
         total_hits: &mut usize,
         cats: &mut BTreeSet<String>,
         first_preview: &mut Option<String>,
     ) -> Value {
         match value {
             Value::String(s) => {
-                let (out, hits, item_cats) = self.redact_internal(s, self.max_string_chars);
+                let (out, hits, item_cats) = self.redact_internal(s, max_string_chars);
                 if hits > 0 {
                     *total_hits += hits;
                     for c in item_cats {
@@ -445,7 +446,9 @@ impl PrivacyGate {
                 let mut out: Vec<Value> = arr
                     .iter()
                     .take(self.max_list_items)
-                    .map(|v| self.sanitize_json_acc(v, total_hits, cats, first_preview))
+                    .map(|v| {
+                        self.sanitize_json_acc(v, max_string_chars, total_hits, cats, first_preview)
+                    })
                     .collect();
                 if arr.len() > self.max_list_items {
                     out.push(Value::String(format!(
@@ -460,7 +463,7 @@ impl PrivacyGate {
                 for (k, v) in map {
                     out.insert(
                         k.clone(),
-                        self.sanitize_json_acc(v, total_hits, cats, first_preview),
+                        self.sanitize_json_acc(v, max_string_chars, total_hits, cats, first_preview),
                     );
                 }
                 Value::Object(out)
@@ -469,14 +472,24 @@ impl PrivacyGate {
         }
     }
 
-    pub fn sanitize_json(&self, value: &Value) -> Value {
+    /// Runs all PrivacyGate secret/PII/keyword redaction rules over a JSON tree using a
+    /// caller-specified per-string character budget (e.g. `16_000` for SwarmBoard payloads
+    /// so long multi-member briefs are never chopped at the default `1200`-char limit while
+    /// still redacting 100% of secrets, IPs, paths, and custom keywords).
+    pub fn sanitize_json_with_limit(&self, value: &Value, max_string_chars: usize) -> Value {
         if !self.enabled {
             return value.clone();
         }
         let mut total_hits = 0usize;
         let mut cats: BTreeSet<String> = BTreeSet::new();
         let mut first_preview: Option<String> = None;
-        let res = self.sanitize_json_acc(value, &mut total_hits, &mut cats, &mut first_preview);
+        let res = self.sanitize_json_acc(
+            value,
+            max_string_chars,
+            &mut total_hits,
+            &mut cats,
+            &mut first_preview,
+        );
         if self.audit_enabled && total_hits > 0 {
             append_audit_entry(
                 &self.data_dir,
@@ -488,6 +501,10 @@ impl PrivacyGate {
             );
         }
         res
+    }
+
+    pub fn sanitize_json(&self, value: &Value) -> Value {
+        self.sanitize_json_with_limit(value, self.max_string_chars)
     }
 }
 

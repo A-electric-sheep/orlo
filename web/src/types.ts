@@ -278,7 +278,15 @@ export interface RunSummary {
   duration_ms?: number | null;
 }
 
-export type PluginSurfaceKind = "dock" | "floating" | "inline" | "workbench";
+export type PluginSurfaceKind =
+  | "dock"
+  | "floating"
+  | "inline"
+  | "workbench"
+  | "header"
+  | "split_pane";
+export type PluginHeaderAction = "split_pane" | "floating" | "popover" | "workbench";
+export type PluginDockAction = "popover" | "split_pane" | "floating" | "workbench";
 export type PluginNavPlacement =
   | "inbox"
   | "studio"
@@ -293,15 +301,158 @@ export interface PluginUiConfig {
   renderer?: "serialkit" | "iframe" | "visio" | "client_js" | string;
   iframe_via_proxy?: boolean;
   dock_enabled?: boolean;
+  dock_label?: string;
+  dock_action?: PluginDockAction;
   bubble_enabled?: boolean;
   workbench_enabled?: boolean;
   nav_label?: string;
   nav_icon?: string;
   nav_after?: PluginNavPlacement;
   nav_order?: number;
+  header_enabled?: boolean;
+  header_icon?: string;
+  header_label?: string;
+  header_order?: number;
+  header_action?: PluginHeaderAction;
+  split_pane_enabled?: boolean;
+  split_pane_title?: string;
+  split_pane_default_width?: number;
   tool_prefixes?: string[];
   default_width?: number;
   default_height?: number;
+}
+
+export interface NativeWindowDockStatus {
+  plugin_id: string;
+  supported: boolean;
+  installed: boolean;
+  exe_found?: boolean;
+  cli_found?: boolean;
+  running: boolean;
+  docked: boolean;
+  visible: boolean;
+  locked: boolean;
+  hwnd?: number | null;
+  dock_mode?: "inside" | "side_snap";
+  clamped?: boolean;
+  min_width?: number | null;
+  min_height?: number | null;
+}
+
+export interface NativeHostFitResult {
+  expanded: boolean;
+  added_width_logical: number;
+  work_area_capped: boolean;
+}
+
+export interface EmbeddedWebviewTab {
+  tab_id: string;
+  space: string;
+  url: string;
+  title: string;
+  loading?: boolean;
+  /** Reported by newer desktop hosts; `undefined` means unknown (keep history buttons enabled). */
+  can_go_back?: boolean;
+  can_go_forward?: boolean;
+}
+
+export interface EmbeddedWebviewDownload {
+  seq?: number;
+  id?: number | string;
+  url?: string;
+  file_name?: string;
+  path?: string;
+  state?: "started" | "finished" | "failed";
+  ts?: number;
+}
+
+export interface EmbeddedWebviewViewport {
+  mode: "auto" | "fixed" | string;
+  width?: number | null;
+  height?: number | null;
+  device_scale_factor?: number;
+  mobile?: boolean;
+  auto_fit?: boolean;
+  effective_zoom?: number;
+  slot_width?: number | null;
+  slot_height?: number | null;
+}
+
+export interface EmbeddedWebviewState {
+  supported: boolean;
+  active_space: string;
+  spaces: string[];
+  active_tab_id: string | null;
+  tabs: EmbeddedWebviewTab[];
+  visible: boolean;
+  locked: boolean;
+  picker_active: boolean;
+  console_error_count: number;
+  viewport?: EmbeddedWebviewViewport;
+  last_download?: EmbeddedWebviewDownload | null;
+}
+
+export interface EmbeddedWebviewSnapshotElement {
+  ref: string;
+  role: string;
+  tag: string;
+  text: string;
+  selector: string;
+  rect: { x: number; y: number; width: number; height: number };
+}
+
+export interface EmbeddedWebviewSnapshot {
+  supported?: boolean;
+  tab_id: string | null;
+  url: string;
+  title: string;
+  text: string;
+  elements: EmbeddedWebviewSnapshotElement[];
+}
+
+export interface EmbeddedWebviewConsoleEntry {
+  ts?: number;
+  level: "log" | "info" | "warn" | "error" | "network" | string;
+  message: string;
+  source?: string;
+  status?: number;
+  url?: string;
+}
+
+export interface EmbeddedWebviewPickedElement {
+  selector: string;
+  tag: string;
+  text: string;
+  html_snippet?: string;
+  url: string;
+  title?: string;
+  rect?: { x: number; y: number; width: number; height: number };
+}
+
+export interface EmbeddedWebviewScreenshotResult {
+  ok: boolean;
+  supported?: boolean;
+  filename?: string;
+  width?: number;
+  height?: number;
+  preview_url?: string;
+  error?: string;
+}
+
+export interface ComposerContextChipInput {
+  id?: string;
+  label: string;
+  value: string;
+  snippet?: string;
+  kind?: "code" | "file" | "browser";
+  language?: string;
+}
+
+export type SplitPluginBadgeTone = "ok" | "warn" | "accent" | "muted";
+
+export interface SplitPluginBadge {
+  text: string;
+  tone?: SplitPluginBadgeTone;
 }
 
 export interface PluginInfo {
@@ -323,6 +474,8 @@ export interface PluginInfo {
   client_script?: string | null;
   has_bridge?: boolean;
   has_client_bundle?: boolean;
+  has_native_dock?: boolean;
+  has_embedded_webview?: boolean;
   ui?: PluginUiConfig | null;
   has_mcp?: boolean;
   description?: string;
@@ -609,6 +762,8 @@ export interface SupervisorMessage {
   content: string;
   kind?: string;
   created_at?: string;
+  /** Optional start timestamp (e.g. first reasoning chunk of `assistant_thought`). */
+  started_at?: string;
   meta?: Record<string, any>;
   attachments?: ChatAttachment[];
   toolCall?: {
@@ -1236,14 +1391,135 @@ export interface OrchestratorGroupBinding {
   system_prompt?: string;
 }
 
+export interface SwarmBoardPolicy {
+  max_members: number;
+  max_wakeups_total: number;
+  max_wakeups_per_member: number;
+  max_ping_pong_pair: number;
+  wall_clock_sec: number;
+  auto_worktree_for_writers: boolean;
+  allow_peer_mentions: boolean;
+  [key: string]: any;
+}
+
+export type SwarmBoardMemberState =
+  | "spawning"
+  | "working"
+  | "waiting"
+  | "paused"
+  | "quarantined"
+  | "pruned"
+  | "done"
+  | string;
+
+export interface SwarmBoardMessage {
+  seq: number;
+  msg_id: string;
+  author: string;
+  kind: "brief" | "update" | "handoff" | "verdict" | "human" | "system" | string;
+  mentions: string[];
+  body: string;
+  artifacts?: string[];
+  created_at: string;
+}
+
+export interface SwarmBoardMember {
+  member_name: string;
+  role: string;
+  group?: string | null;
+  provider_id: string;
+  model: string;
+  supervision_mode: "triage" | "dev" | string;
+  permission_policy: string;
+  sub_session_id: string;
+  worktree_path?: string | null;
+  worktree_branch?: string | null;
+  state: SwarmBoardMemberState;
+  wakeup_count: number;
+  last_read_seq: number;
+  last_summary: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface SwarmBoardSnapshot {
+  ok: boolean;
+  exists?: boolean;
+  scope_id: string;
+  title: string;
+  parent_session_id?: string | null;
+  canvas_mode?: string;
+  closed: boolean;
+  board_seq: number;
+  wakeups_used: number;
+  elapsed_sec: number;
+  policy: SwarmBoardPolicy;
+  pair_counts: Record<string, number>;
+  members: SwarmBoardMember[];
+  messages: SwarmBoardMessage[];
+  total_messages: number;
+}
+
+export interface SwarmBoardSummary {
+  scope_id: string;
+  title: string;
+  parent_session_id?: string | null;
+  closed: boolean;
+  member_count: number;
+  message_count: number;
+  wakeups_used: number;
+  max_wakeups_total: number;
+  board_seq: number;
+  board_started_ms: number;
+}
+
+export interface SwarmBoardMemberSpec {
+  name?: string;
+  role?: string;
+  group?: string;
+  provider_id?: string;
+  model?: string;
+  effort?: string;
+  supervision_mode?: "triage" | "dev" | string;
+  permission_policy?: string;
+  task?: string;
+  isolate_worktree?: boolean;
+  tool_packs?: string[];
+}
+
+export interface SwarmBoardSpawnRequest {
+  scope_id?: string;
+  title?: string;
+  brief: string;
+  parent_session_id?: string;
+  profile_id?: string;
+  cwd?: string;
+  project_id?: string;
+  members?: SwarmBoardMemberSpec[];
+  policy?: Partial<SwarmBoardPolicy>;
+  pre_approved?: boolean;
+  wait_for_idle_sec?: number;
+}
+
+export type SwarmBoardControlAction =
+  | "pause"
+  | "resume"
+  | "quarantine"
+  | "unquarantine"
+  | "prune"
+  | "close_board"
+  | "reopen_board";
+
 export interface OrchestratorProfile {
   id: string;
   name: string;
-  mode: "single" | "lead_worker" | "builder_reviewer" | "role_router" | string;
+  mode: "single" | "lead_worker" | "builder_reviewer" | "role_router" | "swarm_board" | string;
+  icon?: string;
   description?: string;
   lead?: { provider_id: string; supervision_mode?: string } | null;
   roles: Record<string, OrchestratorRoleBinding>;
   groups?: OrchestratorGroupBinding[];
+  board_policy?: SwarmBoardPolicy;
   max_tasks_per_turn?: number;
   max_concurrency?: number;
   warm_pool?: boolean;

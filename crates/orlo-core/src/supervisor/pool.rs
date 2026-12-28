@@ -95,6 +95,7 @@ impl SupervisorManager {
             let (acp_sid_opt, mut rec) = {
                 let mut st = live.state.lock().await;
                 st.thought_buf = String::new();
+                st.thought_started_at = None;
                 st.msg_buf = String::new();
                 st.tool_calls.clear();
                 st.tool_calls.shrink_to_fit();
@@ -247,6 +248,47 @@ impl SupervisorManager {
         .await
     }
 
+    fn resolve_wf_bin_path(&self) -> Option<PathBuf> {
+        std::env::current_exe()
+            .ok()
+            .and_then(|exe| {
+                let is_wf = exe
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .map(|s| s.eq_ignore_ascii_case("wf"))
+                    .unwrap_or(false);
+                if is_wf {
+                    return Some(exe);
+                }
+                let parent = exe.parent()?;
+                for name in ["wf.exe", "wf"] {
+                    let cand = parent.join(name);
+                    if cand.is_file() {
+                        return Some(cand);
+                    }
+                    let res_cand = parent.join("resources").join(name);
+                    if res_cand.is_file() {
+                        return Some(res_cand);
+                    }
+                }
+                None
+            })
+            .or_else(|| {
+                for rel in [
+                    "target/release/wf.exe",
+                    "target/debug/wf.exe",
+                    "target/release/wf",
+                    "target/debug/wf",
+                ] {
+                    let cand = self.data_dir.join(rel);
+                    if cand.is_file() {
+                        return Some(cand);
+                    }
+                }
+                None
+            })
+    }
+
     pub(super) async fn build_mcp_servers_with_packs(
         &self,
         workspace_cwd: Option<&Path>,
@@ -259,6 +301,7 @@ impl SupervisorManager {
     ) -> Value {
         let root_str = self.data_dir.to_string_lossy().to_string();
         let (api_url, api_token) = self.api_endpoint.lock().await.clone();
+        let browser_token = self.browser_token_for_mode(supervision_mode).await;
         let mut servers: Vec<Value> = Vec::new();
 
         // Resolve Tool Pack narrowing rules (progressive disclosure, rate limits, pinned params)
@@ -312,37 +355,10 @@ impl SupervisorManager {
         }
 
         // Action-plane `orlo-runtime` server (pure-Rust `wf mcp`; no L2 approve tool exposed)
-        let wf_bin = std::env::current_exe()
-            .ok()
-            .and_then(|exe| {
-                let is_wf = exe
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .map(|s| s.eq_ignore_ascii_case("orlo"))
-                    .unwrap_or(false);
-                if is_wf {
-                    return Some(exe);
-                }
-                let parent = exe.parent()?;
-                for name in ["orlo.exe", "orlo"] {
-                    let cand = parent.join(name);
-                    if cand.is_file() {
-                        return Some(cand);
-                    }
-                }
-                None
-            })
-            .or_else(|| {
-                for rel in ["target/release/orlo.exe", "target/debug/orlo.exe", "target/release/orlo", "target/debug/orlo"] {
-                    let cand = self.data_dir.join(rel);
-                    if cand.is_file() {
-                        return Some(cand);
-                    }
-                }
-                None
-            })
+        let wf_bin = self
+            .resolve_wf_bin_path()
             .map(|p| norm_slash(&p))
-            .unwrap_or_else(|| "orlo".to_string());
+            .unwrap_or_else(|| "wf".to_string());
         let mut env_list = vec![json!({ "name": "ORLO_ROOT", "value": root_str })];
         if let Some(ws_cwd) = workspace_cwd {
             env_list.push(json!({
@@ -382,9 +398,13 @@ impl SupervisorManager {
         }
         if !api_url.is_empty() {
             env_list.push(json!({ "name": "ORLO_API_URL", "value": api_url }));
+            env_list.push(json!({ "name": "ORLO_BROWSER_API_URL", "value": api_url }));
         }
         if !api_token.is_empty() {
             env_list.push(json!({ "name": "ORLO_API_TOKEN", "value": api_token }));
+        }
+        if !browser_token.is_empty() {
+            env_list.push(json!({ "name": "ORLO_BROWSER_TOKEN", "value": browser_token }));
         }
         if let Some(psid) = parent_session_id.map(str::trim).filter(|s| !s.is_empty()) {
             env_list.push(json!({ "name": "ORLO_PARENT_SESSION_ID", "value": psid }));
@@ -548,11 +568,34 @@ impl SupervisorManager {
             })
         });
 
-        let client = AcpClient::start_for_provider(
+        let mut extra_env: HashMap<String, String> = HashMap::new();
+        extra_env.insert("ORLO_ROOT".to_string(), self.data_dir.to_string_lossy().to_string());
+        let (api_url, _master_api_token) = self.api_endpoint.lock().await.clone();
+        let browser_token = self.browser_token_for_mode(supervision_mode).await;
+        // Security invariant: never expose master ORLO_API_TOKEN into ACP subprocess env;
+        // expose only the mode-scoped browser bearer token (`orlob_rw_*` or `orlob_ro_*`).
+        if !api_url.trim().is_empty() {
+            extra_env.insert("ORLO_BROWSER_API_URL".to_string(), api_url);
+        }
+        if !browser_token.trim().is_empty() {
+            extra_env.insert("ORLO_BROWSER_TOKEN".to_string(), browser_token);
+        }
+        if supervision_mode == "triage" {
+            extra_env.insert("ORLO_CLI_READONLY".to_string(), "1".to_string());
+        }
+        if let Some(bin_dir) = self.resolve_wf_bin_path().and_then(|p| p.parent().map(Path::to_path_buf)) {
+            extra_env.insert(
+                "WF_EXTRA_PATH_DIR".to_string(),
+                bin_dir.to_string_lossy().to_string(),
+            );
+        }
+
+        let client = AcpClient::start_for_provider_with_env(
             spec,
             &self.data_dir,
             &self.data_dir,
             supervision_mode,
+            Some(&extra_env),
             Some(on_notif),
             Some(on_req),
             Some(on_exit),
