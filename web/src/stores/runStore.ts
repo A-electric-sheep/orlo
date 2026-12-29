@@ -2,6 +2,7 @@ import { create } from "zustand";
 import { api, appendAuthToken, waitForBackendReady } from "../api/client";
 import type { BotInfo, BotRunInfo, OverviewData, RunRecord, RunSummary } from "../types";
 import { useWorkbenchStore } from "./workbenchStore";
+import { normalizeRunLogEntry } from "../utils/runLogs";
 
 export interface FsPickerRequest {
   title: string;
@@ -400,7 +401,7 @@ export const useRunStore = create<RunState>((set, get) => ({
             set({
               activeRun: {
                 ...cur,
-                logs: [...cur.logs, payload.entry],
+                logs: [...(cur.logs || []), normalizeRunLogEntry(payload.entry)],
               },
             });
           }

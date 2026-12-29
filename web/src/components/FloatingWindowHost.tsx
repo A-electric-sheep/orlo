@@ -31,6 +31,7 @@ import {
   resolvePluginIframeUrl,
 } from "./PluginMiniWidget";
 import { DshPluginHost, type SplitPaneRuntimeBridge } from "./DshPluginHost";
+import { formatRunLogTime, normalizeRunLogEntry } from "../utils/runLogs";
 
 function hasFloatingOverlayOcclusion(winId: string, winZ: number, minimized: boolean): boolean {
   if (minimized) return true;
@@ -261,27 +262,32 @@ const RunLogsWindow: React.FC<{ runId: string }> = ({ runId }) => {
       {logs.length === 0 ? (
         <div style={{ color: "var(--text-subtle)", padding: 14 }}>暂无运行日志</div>
       ) : (
-        logs.map((entry, idx) => (
-          <div key={idx} style={{ display: "flex", gap: 8, lineHeight: 1.5 }}>
-            <span style={{ color: "var(--text-subtle)", flexShrink: 0 }}>
-              {entry.ts?.slice(11, 19) || ""}
-            </span>
-            <span
-              style={{
-                color:
-                  entry.level === "ERROR"
-                    ? "var(--danger)"
-                    : entry.level === "WARN"
-                    ? "var(--amber)"
-                    : "var(--accent)",
-                flexShrink: 0,
-              }}
-            >
-              [{entry.step_id || "run"}]
-            </span>
-            <span style={{ color: "var(--text-secondary)", wordBreak: "break-word" }}>{entry.message}</span>
-          </div>
-        ))
+        logs.map((rawEntry, idx) => {
+          const entry = normalizeRunLogEntry(rawEntry);
+          return (
+            <div key={idx} style={{ display: "flex", gap: 8, lineHeight: 1.5 }}>
+              <span style={{ color: "var(--text-subtle)", flexShrink: 0 }}>
+                {formatRunLogTime(entry.ts)}
+              </span>
+              <span
+                style={{
+                  color:
+                    entry.level === "ERROR"
+                      ? "var(--danger)"
+                      : entry.level === "WARN"
+                      ? "var(--amber)"
+                      : "var(--accent)",
+                  flexShrink: 0,
+                }}
+              >
+                [{entry.step_id || "run"}]
+              </span>
+              <span style={{ color: "var(--text-secondary)", wordBreak: "break-word" }}>
+                {entry.message}
+              </span>
+            </div>
+          );
+        })
       )}
     </div>
   );

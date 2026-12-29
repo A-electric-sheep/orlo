@@ -261,7 +261,7 @@ export interface RunRecord {
   duration_ms?: number | null;
   steps: StepRecord[];
   artifacts: ArtifactRecord[];
-  logs: RunLogEntry[];
+  logs: Array<RunLogEntry | string>;
   suspend_info?: Record<string, any>;
   graph_snapshot?: GraphIR | null;
 }
