@@ -10,16 +10,26 @@ export type HolidayThemeChoice = "auto" | HolidayThemeId;
 export interface HolidayThemeMeta {
   id: HolidayThemeChoice;
   label: string;
+  labelEn: string;
 }
 
 export const HOLIDAY_THEME_OPTIONS: readonly HolidayThemeMeta[] = [
-  { id: "auto", label: "自动" },
-  { id: "christmas", label: "圣诞" },
-  { id: "new_year", label: "元旦" },
-  { id: "lunar_eve", label: "除夕" },
-  { id: "spring_festival", label: "春节" },
-  { id: "lantern_festival", label: "元宵" },
+  { id: "auto", label: "自动", labelEn: "Auto" },
+  { id: "christmas", label: "圣诞", labelEn: "Christmas" },
+  { id: "new_year", label: "元旦", labelEn: "New Year" },
+  { id: "lunar_eve", label: "除夕", labelEn: "Lunar Eve" },
+  { id: "spring_festival", label: "春节", labelEn: "Spring Festival" },
+  { id: "lantern_festival", label: "元宵", labelEn: "Lantern Festival" },
 ] as const;
+
+export function getHolidayThemeOptions(
+  locale: "zh-CN" | "en-US" = "zh-CN"
+): Array<{ id: HolidayThemeChoice; label: string }> {
+  return HOLIDAY_THEME_OPTIONS.map((opt) => ({
+    id: opt.id,
+    label: locale === "en-US" ? opt.labelEn : opt.label,
+  }));
+}
 
 /**
  * Verified Gregorian dates [month (1-12), day (1-31)] of Chinese New Year (正月初一)

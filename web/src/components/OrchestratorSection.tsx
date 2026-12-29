@@ -13,6 +13,7 @@ import {
   Zap,
 } from "lucide-react";
 import { api } from "../api/client";
+import { localizeOrchestratorProfile, useI18n } from "../i18n";
 import { useRunStore } from "../stores/runStore";
 import { HarnessAvatar } from "./HarnessAvatar";
 import { ModalDialog } from "./ModalDialog";
@@ -96,6 +97,7 @@ export const OrchestratorSection: React.FC<OrchestratorSectionProps> = ({
   onClearSearch,
   onMatchCountChange,
 }) => {
+  const { locale, pick } = useI18n();
   const showToast = useRunStore((s) => s.showToast);
   const overviewProviders = useRunStore((s) => s.overview?.acp_providers || []);
   const defaultOverviewPid = useRunStore((s) => s.overview?.default_provider_id || "");
@@ -641,7 +643,8 @@ export const OrchestratorSection: React.FC<OrchestratorSectionProps> = ({
       const roleHay = Object.entries(prof.roles || {})
         .map(([rn, rc]) => `${rn} ${getRoleMeta(rn).short} ${rc.provider_id} ${rc.model || ""}`)
         .join(" ");
-      const hay = `${prof.name} ${prof.id} ${prof.mode} ${modeLabel} ${prof.description || ""} ${roleHay}`.toLowerCase();
+      const loc = localizeOrchestratorProfile(prof, locale);
+      const hay = `${prof.name} ${loc.name} ${prof.id} ${prof.mode} ${modeLabel} ${prof.description || ""} ${loc.description} ${roleHay}`.toLowerCase();
       return hay.includes(queryLower);
     });
   }, [profiles, queryLower]);
@@ -742,15 +745,19 @@ export const OrchestratorSection: React.FC<OrchestratorSectionProps> = ({
                       <OrchestratorProfileIcon icon={prof.icon} mode={prof.mode} size={16} />
                     </span>
                     <div className="orch-card-title-block">
-                      <div className="orch-card-name">{prof.name}</div>
+                      <div className="orch-card-name">{localizeOrchestratorProfile(prof, locale).name}</div>
                       <div className="orch-card-sub">
                         <span className="orch-mode-tag" title={prof.mode}>
                           {modeMeta.label}
                         </span>
                         <span className="orch-sub-dot" aria-hidden="true">·</span>
                         <span>
-                          {roleEntries.length > 0 ? `${roleEntries.length} 个角色` : "单引擎直连"}
-                          {(prof.groups?.length || 0) > 0 ? ` · ${prof.groups!.length} 分组` : ""}
+                          {roleEntries.length > 0
+                            ? pick(`${roleEntries.length} 个角色`, `${roleEntries.length} roles`)
+                            : pick("单引擎直连", "Single engine")}
+                          {(prof.groups?.length || 0) > 0
+                            ? pick(` · ${prof.groups!.length} 分组`, ` · ${prof.groups!.length} groups`)
+                            : ""}
                         </span>
                       </div>
                     </div>
@@ -759,23 +766,27 @@ export const OrchestratorSection: React.FC<OrchestratorSectionProps> = ({
                     {isDefault ? (
                       <span className="orch-active-pill">
                         <span className="orch-active-dot" aria-hidden="true" />
-                        <span>默认生效</span>
+                        <span>{pick("默认生效", "Default")}</span>
                       </span>
                     ) : (
                       <button
                         type="button"
                         className="orch-default-btn"
-                        title="设为新建会话默认编排模式"
+                        title={pick("设为新建会话默认编排模式", "Set as default profile for new chats")}
                         onClick={() => void handleSetDefault(prof.id)}
                       >
                         <Check size={12} />
-                        <span>设为默认</span>
+                        <span>{pick("设为默认", "Set default")}</span>
                       </button>
                     )}
                   </div>
                 </div>
 
-                {prof.description && <p className="orch-card-desc">{prof.description}</p>}
+                {localizeOrchestratorProfile(prof, locale).description && (
+                  <p className="orch-card-desc">
+                    {localizeOrchestratorProfile(prof, locale).description}
+                  </p>
+                )}
 
                 <div className="orch-topology">
                   {roleEntries.length > 0 ? (
@@ -789,7 +800,7 @@ export const OrchestratorSection: React.FC<OrchestratorSectionProps> = ({
                             key={rname}
                             className="orch-route-row"
                             title={`${rname} → ${pLabel} (${rcfg.provider_id})${rcfg.model ? ` / ${rcfg.model}` : ""} · ${
-                              isWritable ? "可写" : "只读"
+                              isWritable ? pick("可写", "Writable") : pick("只读", "Read-only")
                             }`}
                           >
                             <span className={`orch-route-role ${rmeta.tone}`}>{rmeta.short}</span>

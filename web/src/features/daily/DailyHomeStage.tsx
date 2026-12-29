@@ -43,7 +43,7 @@ import type {
   WorkflowMeta,
 } from "../../types";
 import type { HolidayThemeId, HomeLayoutPreset, SendShortcutMode } from "../../utils/uiPrefs";
-import { formatRelativeTimeI18n, useI18n } from "../../i18n";
+import { formatRelativeTimeI18n, localizeOrchestratorProfile, useI18n } from "../../i18n";
 import { getHeroStarters, type HeroStarterItem } from "./constants";
 
 /*
@@ -281,7 +281,7 @@ export const DailyHomeStage: React.FC<DailyHomeStageProps> = ({
             <div
               className="ade-opt-chip"
               style={{ padding: "0 4px 0 8px" }}
-              title="选择多 ACP 模型编排模式"
+              title={pick("选择多 ACP 模型编排模式", "Select multi-ACP orchestration profile")}
             >
               <OrchestratorProfileIcon
                 icon={curProf?.icon}
@@ -294,7 +294,7 @@ export const DailyHomeStage: React.FC<DailyHomeStageProps> = ({
                 preferDirection={popoverDir}
                 minMenuWidth={280}
                 maxMenuWidth={380}
-                ariaLabel="选择模型编排模式"
+                ariaLabel={pick("选择模型编排模式", "Select orchestration profile")}
                 style={{
                   border: "none",
                   background: "transparent",
@@ -303,13 +303,16 @@ export const DailyHomeStage: React.FC<DailyHomeStageProps> = ({
                   padding: "0 4px",
                 }}
                 value={orchProfileId}
-                options={orchProfiles.map((p) => ({
-                  value: p.id,
-                  label: p.name,
-                  shortLabel: p.name.replace(/[（(][^）)]*[）)]/g, "").trim() || p.name,
-                  subtitle: p.description,
-                  icon: <OrchestratorProfileIcon icon={p.icon} mode={p.mode} size={13} />,
-                }))}
+                options={orchProfiles.map((p) => {
+                  const loc = localizeOrchestratorProfile(p, locale);
+                  return {
+                    value: p.id,
+                    label: loc.name,
+                    shortLabel: loc.shortName,
+                    subtitle: loc.description,
+                    icon: <OrchestratorProfileIcon icon={p.icon} mode={p.mode} size={13} />,
+                  };
+                })}
                 onChange={(val) => setOrchProfileId(val)}
               />
             </div>

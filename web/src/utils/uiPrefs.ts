@@ -4,6 +4,7 @@ import type { ThemeWallpaperConfig } from "../types";
 import {
   HOLIDAY_THEME_OPTIONS,
   detectHolidayForDate,
+  getHolidayThemeOptions,
   getNewYearDisplayYear,
   resolveHolidayTheme,
   type HolidayThemeChoice,
@@ -12,6 +13,7 @@ import {
 
 export {
   HOLIDAY_THEME_OPTIONS,
+  getHolidayThemeOptions,
   getNewYearDisplayYear,
   type HolidayThemeChoice,
   type HolidayThemeId,

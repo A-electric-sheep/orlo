@@ -1,5 +1,6 @@
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { SelectPopover, type SelectOption } from "./SelectPopover";
+import { useI18n } from "../i18n";
 import {
   Activity,
   ArrowUp,
@@ -207,6 +208,7 @@ export const AgentComposer: React.FC<AgentComposerProps> = ({
   stopping = false,
   allowQueueWhileTurning = false,
 }) => {
+  const { pick } = useI18n();
   const activeGraph = useGraphStore((s) => s.activeGraph);
   const selectedNodeId = useGraphStore((s) => s.selectedNodeId);
   const skills = useGraphStore((s) => s.skills);
@@ -883,11 +885,11 @@ export const AgentComposer: React.FC<AgentComposerProps> = ({
     }
     for (const tid of Object.keys(overview?.tools || {})) {
       if (!q || tid.toLowerCase().includes(q)) {
-        out.push({ id: `tool:${tid}`, kind: "tool", label: tid, value: tid, sub: "插件工具" });
+        out.push({ id: `tool:${tid}`, kind: "tool", label: tid, value: tid, sub: pick("插件工具", "Plugin tool") });
       }
     }
     return out.slice(0, 20);
-  }, [activeGraph, contextMode, menuQuery, overview, projectFiles, projectId, skills]);
+  }, [activeGraph, contextMode, menuQuery, overview, pick, projectFiles, projectId, skills]);
 
   const filteredSlashes = useMemo(() => {
     const q = menuQuery.toLowerCase();
@@ -1768,7 +1770,10 @@ export const AgentComposer: React.FC<AgentComposerProps> = ({
                 type="button"
                 className="composer-send-btn is-queue-send"
                 data-testid="composer-queue-send-btn"
-                title="加入排队（本轮结束后自动发送；可在上方浮条右侧点发送插队）"
+                title={pick(
+                  "加入排队（本轮结束后自动发送；可在上方浮条右侧点发送插队）",
+                  "Queue message (sends automatically after current turn; steer from bar above)"
+                )}
                 onClick={submit}
               >
                 <ArrowUp size={isDock ? 13 : 15} strokeWidth={2.3} />
@@ -1780,7 +1785,11 @@ export const AgentComposer: React.FC<AgentComposerProps> = ({
                 className={`composer-send-btn stop${stopping ? " is-stopping" : ""}`}
                 data-testid="composer-stop-btn"
                 disabled={false}
-                title={stopping ? "正在中止… 再次点击强制中断" : "中止当前连接或生成"}
+                title={
+                  stopping
+                    ? pick("正在中止… 再次点击强制中断", "Stopping… click again to force stop")
+                    : pick("中止当前连接或生成", "Stop current generation")
+                }
                 onClick={onStop}
               >
                 <Square size={isDock ? 10 : 12} />
@@ -1794,8 +1803,8 @@ export const AgentComposer: React.FC<AgentComposerProps> = ({
                 disabled={!hasSendableContent || hasUploadingImages || disabled}
                 title={
                   sendShortcut === "ctrl_enter"
-                    ? "发送 (Ctrl+Enter；Enter 换行；支持粘贴/拖入图片)"
-                    : "发送 (Enter；Shift+Enter 换行；支持粘贴/拖入图片)"
+                    ? pick("发送 (Ctrl+Enter；Enter 换行；支持粘贴/拖入图片)", "Send (Ctrl+Enter; Enter for newline; paste/drop images)")
+                    : pick("发送 (Enter；Shift+Enter 换行；支持粘贴/拖入图片)", "Send (Enter; Shift+Enter for newline; paste/drop images)")
                 }
                 onClick={submit}
               >

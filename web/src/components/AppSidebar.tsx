@@ -1720,8 +1720,11 @@ export const AppSidebar: React.FC<AppSidebarProps> = ({ theme, onToggleTheme, on
                         type="button"
                         className="ade-project-add ade-project-cfg"
                         data-testid={`sidebar-project-settings-${proj.id}`}
-                        title={`管理「${proj.name}」的插件、技能与 MCP 配置`}
-                        aria-label={`项目设置：${proj.name}`}
+                        title={pick(
+                          `管理「${proj.name}」的插件、技能与 MCP 配置`,
+                          `Manage plugins, skills, and MCP for "${proj.name}"`
+                        )}
+                        aria-label={pick(`项目设置：${proj.name}`, `Project settings: ${proj.name}`)}
                         onClick={() => openProjectInSettings(proj.id)}
                       >
                         <Settings size={11.5} />
@@ -1729,7 +1732,7 @@ export const AppSidebar: React.FC<AppSidebarProps> = ({ theme, onToggleTheme, on
                       <button
                         type="button"
                         className="ade-project-add"
-                        title={`在 ${proj.name} 中新建会话`}
+                        title={pick(`在 ${proj.name} 中新建会话`, `New chat in ${proj.name}`)}
                         onClick={() => {
                           setActiveTab("threads");
                           startNewThreadDraft(proj.id);
@@ -1827,7 +1830,7 @@ export const AppSidebar: React.FC<AppSidebarProps> = ({ theme, onToggleTheme, on
                     <button
                       type="button"
                       className={`ade-mini-action ${pinPickerOpen ? "active" : ""}`}
-                      title="自定义置顶的工作流 / 自动化"
+                      title={pick("自定义置顶的工作流 / 自动化", "Customize pinned workflows / automations")}
                       onClick={() => setPinPickerOpen((v) => !v)}
                     >
                       <SlidersHorizontal size={12} />
@@ -1835,18 +1838,18 @@ export const AppSidebar: React.FC<AppSidebarProps> = ({ theme, onToggleTheme, on
                     {pinPickerOpen && (
                       <div className="ade-pin-picker" onClick={(e) => e.stopPropagation()}>
                         <div className="ade-pin-picker-head">
-                          <span>选择置顶项</span>
+                          <span>{pick("选择置顶项", "Select pinned items")}</span>
                           <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
                             {customPinnedKeys !== null && (
                               <button type="button" className="ade-pin-picker-reset" onClick={resetPinnedKeys}>
-                                恢复默认
+                                {pick("恢复默认", "Reset defaults")}
                               </button>
                             )}
                             <button
                               type="button"
                               className="ade-mini-action"
-                              aria-label="关闭置顶选择器"
-                              title="关闭"
+                              aria-label={pick("关闭置顶选择器", "Close pin picker")}
+                              title={pick("关闭", "Close")}
                               onClick={() => setPinPickerOpen(false)}
                             >
                               <X size={12} />
@@ -1854,7 +1857,9 @@ export const AppSidebar: React.FC<AppSidebarProps> = ({ theme, onToggleTheme, on
                           </div>
                         </div>
                         <div className="ade-pin-picker-list">
-                          {bots.length > 0 && <div className="ade-pin-picker-sub">自动化</div>}
+                          {bots.length > 0 && (
+                            <div className="ade-pin-picker-sub">{pick("自动化", "Automations")}</div>
+                          )}
                           {bots.map((b) => {
                             const k = `bot:${b.id}`;
                             const checked = activePinnedKeySet.has(k);
@@ -1871,7 +1876,9 @@ export const AppSidebar: React.FC<AppSidebarProps> = ({ theme, onToggleTheme, on
                               </button>
                             );
                           })}
-                          {workflows.length > 0 && <div className="ade-pin-picker-sub">工作流</div>}
+                          {workflows.length > 0 && (
+                            <div className="ade-pin-picker-sub">{pick("工作流", "Workflows")}</div>
+                          )}
                           {workflows.map((w) => {
                             const k = `wf:${w.id}`;
                             const checked = activePinnedKeySet.has(k);
@@ -1897,7 +1904,9 @@ export const AppSidebar: React.FC<AppSidebarProps> = ({ theme, onToggleTheme, on
                 <SmoothCollapse open={!pinnedSectionCollapsed} keepMounted durationMs={150} className="ade-proj-collapse">
                   <div className="ade-pin-list">
                     {pinnedItems.length === 0 ? (
-                      <div className="ade-thread-empty">点击右上角按钮添加置顶项</div>
+                      <div className="ade-thread-empty">
+                        {pick("点击右上角按钮添加置顶项", "Click top-right button to pin items")}
+                      </div>
                     ) : (
                       pinnedItems.map((entry) => {
                         if (entry.kind === "bot") {
@@ -1913,22 +1922,31 @@ export const AppSidebar: React.FC<AppSidebarProps> = ({ theme, onToggleTheme, on
                                 focusBot(bot.id);
                                 setActiveTab("bots");
                               }}
-                              title={`${bot.name}（点击定位到该哨兵卡片，右侧开关可快速启停）`}
+                              title={pick(
+                                `${bot.name}（点击定位到该哨兵卡片，右侧开关可快速启停）`,
+                                `${bot.name} (click to locate sentinel, toggle switch on the right)`
+                              )}
                             >
                               <span className={`ade-pin-row-ico ${enabled ? "is-on" : ""}`}>
                                 {getBotIcon(bot)}
                               </span>
                               <span className="ade-pin-row-name">{bot.name}</span>
                               {count > 0 ? (
-                                <span className="ade-pin-row-meta mono">{count}次</span>
+                                <span className="ade-pin-row-meta mono">
+                                  {pick(`${count}次`, `${count}x`)}
+                                </span>
                               ) : !enabled ? (
-                                <span className="ade-pin-row-meta">已暂停</span>
+                                <span className="ade-pin-row-meta">{pick("已暂停", "Paused")}</span>
                               ) : null}
                               <button
                                 type="button"
                                 role="switch"
                                 aria-checked={enabled}
-                                aria-label={`${enabled ? "暂停" : "启用"} ${bot.name}`}
+                                aria-label={
+                                  enabled
+                                    ? pick(`暂停 ${bot.name}`, `Pause ${bot.name}`)
+                                    : pick(`启用 ${bot.name}`, `Enable ${bot.name}`)
+                                }
                                 className={`ade-mini-switch ${enabled ? "on" : ""}`}
                                 onClick={(e) => {
                                   e.stopPropagation();
@@ -1957,12 +1975,14 @@ export const AppSidebar: React.FC<AppSidebarProps> = ({ theme, onToggleTheme, on
                             <span className="ade-pin-row-ico">{getWorkflowIcon(wf)}</span>
                             <span className="ade-pin-row-name">{wf.name}</span>
                             <span className="ade-pin-row-meta mono">
-                              {wfCount > 0 ? `${wfCount}次` : `${wf.steps?.length || 0}步`}
+                              {wfCount > 0
+                                ? pick(`${wfCount}次`, `${wfCount}x`)
+                                : pick(`${wf.steps?.length || 0}步`, `${wf.steps?.length || 0} steps`)}
                             </span>
                             <button
                               type="button"
                               className="ade-pin-play-btn"
-                              title={`运行「${wf.name}」`}
+                              title={pick(`运行「${wf.name}」`, `Run "${wf.name}"`)}
                               onClick={(e) => {
                                 e.stopPropagation();
                                 openLaunchModal(wf.id);

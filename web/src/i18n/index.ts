@@ -6,6 +6,11 @@ import { resolveLocale, SUPPORTED_LOCALE_CHOICES, type ResolvedLocale, type UiLo
 import { zhCN, type I18nKey } from "./zh-CN";
 
 export { resolveLocale, SUPPORTED_LOCALE_CHOICES, type ResolvedLocale, type UiLocaleChoice, type I18nKey };
+export {
+  BUILTIN_ORCHESTRATOR_I18N,
+  localizeOrchestratorProfile,
+  shortOrchestratorName,
+} from "./orchestratorProfiles";
 
 const DICTIONARIES: Record<ResolvedLocale, Record<I18nKey, string>> = {
   "zh-CN": zhCN,

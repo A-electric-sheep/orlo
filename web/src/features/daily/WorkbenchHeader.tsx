@@ -33,7 +33,7 @@ import {
   type HomeLayoutPreset,
   type TraceDisplayMode,
 } from "../../utils/uiPrefs";
-import { useI18n } from "../../i18n";
+import { localizeOrchestratorProfile, useI18n } from "../../i18n";
 import type {
   BackgroundTaskItem,
   DelegationItem,
@@ -319,7 +319,7 @@ export const WorkbenchHeader: React.FC<WorkbenchHeaderProps> = ({
                   void onRenameThread(activeThreadId, clean).then((ok) => {
                     if (ok) {
                       setDetail((d) => (d ? { ...d, title: clean } : d));
-                      showToast("已重命名会话", "ok");
+                      showToast(pick("已重命名会话", "Chat renamed"), "ok");
                     }
                   });
                 }
@@ -327,13 +327,13 @@ export const WorkbenchHeader: React.FC<WorkbenchHeaderProps> = ({
               }}
             >
               <span className="ade-title-sizer" aria-hidden="true">
-                {titleDraft || detail.title || "日常会话"}
+                {titleDraft || detail.title || pick("日常会话", "Chat")}
               </span>
               <input
                 className="ade-title-input"
                 autoFocus
                 size={1}
-                aria-label="重命名会话标题"
+                aria-label={pick("重命名会话标题", "Rename chat title")}
                 value={titleDraft}
                 onChange={(e) => setTitleDraft(e.target.value)}
                 onKeyDown={(e) => {
@@ -351,7 +351,7 @@ export const WorkbenchHeader: React.FC<WorkbenchHeaderProps> = ({
             <button
               type="button"
               className="ade-thread-heading"
-              title="点击重命名会话"
+              title={pick("点击重命名会话", "Click to rename chat")}
               onClick={() => {
                 setTitleDraft(detail.title || "");
                 setEditingTitle(true);
@@ -362,10 +362,10 @@ export const WorkbenchHeader: React.FC<WorkbenchHeaderProps> = ({
                   size={12}
                   className="spin"
                   style={{ color: "var(--accent)", flexShrink: 0 }}
-                  aria-label="运行中"
+                  aria-label={pick("运行中", "Running")}
                 />
               )}
-              <span className="ade-thread-heading-text">{detail.title || "日常会话"}</span>
+              <span className="ade-thread-heading-text">{detail.title || pick("日常会话", "Chat")}</span>
               <Edit3 size={12} className="ade-heading-edit-ico" />
             </button>
           )
@@ -418,13 +418,17 @@ export const WorkbenchHeader: React.FC<WorkbenchHeaderProps> = ({
                   data-testid="header-reconnect-orb"
                   title={
                     isDone
-                      ? "已恢复实时连接"
+                      ? pick("已恢复实时连接", "Live connection restored")
                       : isConnecting
-                        ? "正在恢复会话连接…"
-                        : "会话连接已休眠，点击恢复连接"
+                        ? pick("正在恢复会话连接…", "Reconnecting session…")
+                        : pick("会话连接已休眠，点击恢复连接", "Session connection idle, click to reconnect")
                   }
                   aria-label={
-                    isDone ? "已恢复实时连接" : isConnecting ? "正在恢复连接" : "恢复会话连接"
+                    isDone
+                      ? pick("已恢复实时连接", "Live connection restored")
+                      : isConnecting
+                        ? pick("正在恢复连接", "Reconnecting")
+                        : pick("恢复会话连接", "Reconnect session")
                   }
                   disabled={isConnecting || isDone}
                   onClick={onResume}
@@ -478,13 +482,16 @@ export const WorkbenchHeader: React.FC<WorkbenchHeaderProps> = ({
       <div className="ade-header-right">
         {activeThreadId && orchProfiles.length > 0 && (() => {
           const curProf = orchProfiles.find((p) => p.id === orchProfileId);
+          const curLoc = curProf
+            ? localizeOrchestratorProfile(curProf, locale)
+            : { shortName: shortOrchLabel(orchProfileId) };
           return (
             <SelectPopover
               size="xs"
               preferDirection="down"
               minMenuWidth={280}
               maxMenuWidth={380}
-              ariaLabel="切换模型编排模式"
+              ariaLabel={pick("切换模型编排模式", "Switch orchestration profile")}
               leadingIcon={
                 <OrchestratorProfileIcon
                   icon={curProf?.icon}
@@ -494,24 +501,32 @@ export const WorkbenchHeader: React.FC<WorkbenchHeaderProps> = ({
                 />
               }
               className={`ade-header-orch ${orchProfileId !== "single" ? "is-multi" : ""}`}
-              title={`编排模式：${shortOrchLabel(
-                curProf?.name || orchProfileId
-              )} · 点击切换当前会话的多 ACP 模型编排`}
+              title={pick(
+                `编排模式：${curLoc.shortName} · 点击切换当前会话的多 ACP 模型编排`,
+                `Orchestration: ${curLoc.shortName} · Click to switch multi-ACP profile`
+              )}
               value={orchProfileId}
-              options={orchProfiles.map((p) => ({
-                value: p.id,
-                label: p.name,
-                shortLabel: shortOrchLabel(p.name),
-                subtitle: p.description,
-                icon: <OrchestratorProfileIcon icon={p.icon} mode={p.mode} size={13} />,
-              }))}
+              options={orchProfiles.map((p) => {
+                const loc = localizeOrchestratorProfile(p, locale);
+                return {
+                  value: p.id,
+                  label: loc.name,
+                  shortLabel: loc.shortName,
+                  subtitle: loc.description,
+                  icon: <OrchestratorProfileIcon icon={p.icon} mode={p.mode} size={13} />,
+                };
+              })}
               onChange={(val) => {
                 setOrchProfileId(val);
+                const nextProf = orchProfiles.find((p) => p.id === val);
+                const nextShort = nextProf
+                  ? localizeOrchestratorProfile(nextProf, locale).shortName
+                  : shortOrchLabel(val);
                 void api
                   .setSessionOrchestratorProfile(activeThreadId, val)
                   .then(() =>
                     showToast(
-                      `已切换编排模式：${shortOrchLabel(orchProfiles.find((p) => p.id === val)?.name || val)}`,
+                      pick(`已切换编排模式：${nextShort}`, `Switched orchestration: ${nextShort}`),
                       "ok"
                     )
                   )

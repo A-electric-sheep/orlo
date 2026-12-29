@@ -16,8 +16,8 @@ import {
   applyActiveThemeFromBackend,
   DEFAULT_CUSTOM_COLORS,
   DEFAULT_THEME_WALLPAPER,
+  getHolidayThemeOptions,
   getHomeLayoutOptions,
-  HOLIDAY_THEME_OPTIONS,
   isHolidayPreviewAllowed,
   type ChatWidthPreset,
   type HolidayEffectsMode,
@@ -591,7 +591,7 @@ export const ThemeTab: React.FC<ThemeTabProps> = ({
                   ariaLabel={pick("节日测试预览", "Holiday preview")}
                   testId="settings-holiday-theme-seg"
                 >
-                  {HOLIDAY_THEME_OPTIONS.map((opt) => (
+                  {getHolidayThemeOptions(locale).map((opt) => (
                     <button
                       key={opt.id}
                       type="button"
