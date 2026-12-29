@@ -942,6 +942,17 @@
   z-index: 60;
 }
 
+.floating-layer.is-top-layer {
+  width: 100vw;
+  height: 100vh;
+  margin: 0;
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: inherit;
+  overflow: visible;
+}
+
 .float-win {
   position: absolute;
   pointer-events: auto;

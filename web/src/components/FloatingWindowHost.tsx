@@ -1,4 +1,5 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import {
   Activity,
   CircleDot,
@@ -31,6 +32,22 @@ import {
   resolvePluginIframeUrl,
 } from "./PluginMiniWidget";
 import { DshPluginHost, type SplitPaneRuntimeBridge } from "./DshPluginHost";
+import {
+  clearFloatingEscapeHandled,
+  markFloatingEscapeHandled,
+  resolveFloatingLayerPromotion,
+  shouldFloatingLayerHandleEscape,
+} from "../utils/floatingLayer";
+
+function findTopmostOpenDialog(): HTMLDialogElement | null {
+  if (typeof document === "undefined") return null;
+  const dialogs = document.querySelectorAll<HTMLDialogElement>("dialog[open]");
+  for (let i = dialogs.length - 1; i >= 0; i--) {
+    const dlg = dialogs[i];
+    if (dlg.isConnected && dlg.open) return dlg;
+  }
+  return null;
+}
 
 function hasFloatingOverlayOcclusion(winId: string, winZ: number, minimized: boolean): boolean {
   if (minimized) return true;
@@ -516,8 +533,15 @@ const DraggableWindow: React.FC<{ win: FloatingWindowItem }> = ({ win }) => {
 
 export const FloatingWindowHost: React.FC = () => {
   const windows = useWindowStore((s) => s.windows);
+  const topZ = useWindowStore((s) => s.topZ);
   const focusWindow = useWindowStore((s) => s.focusWindow);
   const closeWindow = useWindowStore((s) => s.closeWindow);
+  const [activeDialog, setActiveDialog] = useState<HTMLDialogElement | null>(() =>
+    findTopmostOpenDialog()
+  );
+  const [promotedDialog, setPromotedDialog] = useState<HTMLDialogElement | null>(null);
+  const prevTopZRef = useRef(topZ);
+  const layerRef = useRef<(HTMLDivElement & { showPopover?: () => void; hidePopover?: () => void }) | null>(null);
 
   // Mutual exclusion: if a plugin opens in the right split pane (header, dock, ai_reveal,
   // or plugin splitPane.open()), close its floating console window so both surfaces never
@@ -533,6 +557,85 @@ export const FloatingWindowHost: React.FC = () => {
     });
   }, []);
 
+  // Track topmost open native `<dialog>` so floating windows opened/focused from inside
+  // a modal dialog can portal into it and promote above it via Popover Top Layer.
+  useEffect(() => {
+    if (typeof MutationObserver === "undefined" || !document.body) return;
+    const syncDialog = () => {
+      const topmost = findTopmostOpenDialog();
+      setActiveDialog(topmost);
+      setPromotedDialog((prev) =>
+        prev && prev.isConnected && prev.open && prev === topmost ? prev : null
+      );
+    };
+    syncDialog();
+    const mo = new MutationObserver((mutations) => {
+      for (const m of mutations) {
+        if (m.type === "attributes" && m.target instanceof HTMLDialogElement) {
+          syncDialog();
+          return;
+        }
+        if (m.type === "childList") {
+          const touchesDialog = [...m.addedNodes, ...m.removedNodes].some(
+            (n) =>
+              n instanceof HTMLDialogElement ||
+              (n instanceof Element && Boolean(n.querySelector("dialog")))
+          );
+          if (touchesDialog) {
+            syncDialog();
+            return;
+          }
+        }
+      }
+    });
+    mo.observe(document.body, {
+      childList: true,
+      subtree: true,
+      attributes: true,
+      attributeFilter: ["open"],
+    });
+    return () => mo.disconnect();
+  }, []);
+
+  useLayoutEffect(() => {
+    if (windows.length === 0) {
+      prevTopZRef.current = topZ;
+      setPromotedDialog(null);
+      return;
+    }
+    if (topZ !== prevTopZRef.current) {
+      prevTopZRef.current = topZ;
+      const topmost = findTopmostOpenDialog();
+      setActiveDialog(topmost);
+      setPromotedDialog(topmost);
+    }
+  }, [topZ, windows.length]);
+
+  const hasVisibleWindows = windows.some((w) => !w.minimized);
+  const promoteAboveDialog = resolveFloatingLayerPromotion({
+    activeDialogConnected: Boolean(activeDialog && activeDialog.isConnected && activeDialog.open),
+    sameDialog: Boolean(activeDialog && promotedDialog === activeDialog),
+    hasWindows: windows.length > 0,
+  });
+
+  useLayoutEffect(() => {
+    const el = layerRef.current;
+    if (!promoteAboveDialog || !el || typeof el.showPopover !== "function") return;
+    try {
+      if (el.matches(":popover-open")) el.hidePopover?.();
+      el.showPopover();
+    } catch {
+      // graceful fallback when Popover API is unavailable
+    }
+    return () => {
+      try {
+        if (el.matches(":popover-open")) el.hidePopover?.();
+      } catch {
+        // ignore
+      }
+    };
+  }, [promoteAboveDialog, activeDialog, topZ]);
+
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== "Escape") return;
@@ -541,53 +644,87 @@ export const FloatingWindowHost: React.FC = () => {
         target?.closest(".ade-dsh-host-surface, .dshv-overlayDialog, .dshv-tour, input, textarea, select") ||
         document.querySelector(".modal-backdrop, .sp-popover, .model-picker-popover, .ade-qsearch-backdrop, .wf-switcher-popover, .dshv-overlayDialog")
       ) {
+        clearFloatingEscapeHandled();
         return;
       }
       const visible = useWindowStore.getState().windows.filter((w) => !w.minimized);
-      if (visible.length === 0) return;
+      if (
+        !shouldFloatingLayerHandleEscape({
+          hasOpenDialog: Boolean(findTopmostOpenDialog()),
+          promoteAboveDialog,
+          hasVisibleWindows: visible.length > 0,
+        })
+      ) {
+        clearFloatingEscapeHandled();
+        return;
+      }
+      e.preventDefault();
+      e.stopPropagation();
+      if (promoteAboveDialog) {
+        markFloatingEscapeHandled();
+      } else {
+        clearFloatingEscapeHandled();
+      }
       const topWin = visible.reduce((a, b) => (b.z > a.z ? b : a));
       closeWindow(topWin.id);
     };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [closeWindow]);
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
+  }, [closeWindow, promoteAboveDialog]);
 
   const minimized = windows.filter((w) => w.minimized);
 
-  return (
-    <>
-      <div className="floating-layer">
-        {windows.map((win) => (
-          <DraggableWindow key={win.id} win={win} />
+  const windowNodes = windows.map((win) => (
+    <DraggableWindow key={win.id} win={win} />
+  ));
+
+  const dockNode =
+    minimized.length > 0 ? (
+      <div className="window-dock">
+        {minimized.map((w) => (
+          <button key={w.id} type="button" className="dock-pill" onClick={() => focusWindow(w.id)}>
+            {w.kind === "gate" ? (
+              <ShieldCheck size={13} style={{ color: "var(--amber)" }} />
+            ) : w.kind === "run_logs" ? (
+              <ScrollText size={13} style={{ color: "var(--cyan)" }} />
+            ) : w.kind === "plugin_console" ? (
+              <PluginGlyph
+                plugin={
+                  (useRunStore.getState().overview?.plugins || []).find(
+                    (p) => (p.tool_id || p.id) === w.pluginId
+                  ) || null
+                }
+                pluginId={w.pluginId}
+                size={13}
+              />
+            ) : (
+              <SquareTerminal size={13} style={{ color: "var(--violet)" }} />
+            )}
+            <span>{w.title}</span>
+          </button>
         ))}
       </div>
+    ) : null;
 
-      {minimized.length > 0 && (
-        <div className="window-dock">
-          {minimized.map((w) => (
-            <button key={w.id} type="button" className="dock-pill" onClick={() => focusWindow(w.id)}>
-              {w.kind === "gate" ? (
-                <ShieldCheck size={13} style={{ color: "var(--amber)" }} />
-              ) : w.kind === "run_logs" ? (
-                <ScrollText size={13} style={{ color: "var(--cyan)" }} />
-              ) : w.kind === "plugin_console" ? (
-                <PluginGlyph
-                  plugin={
-                    (useRunStore.getState().overview?.plugins || []).find(
-                      (p) => (p.tool_id || p.id) === w.pluginId
-                    ) || null
-                  }
-                  pluginId={w.pluginId}
-                  size={13}
-                />
-              ) : (
-                <SquareTerminal size={13} style={{ color: "var(--violet)" }} />
-              )}
-              <span>{w.title}</span>
-            </button>
-          ))}
-        </div>
-      )}
+  if (promoteAboveDialog && activeDialog && activeDialog.isConnected) {
+    return createPortal(
+      <div
+        ref={layerRef}
+        className="floating-layer is-top-layer"
+        data-has-visible={hasVisibleWindows ? "true" : "false"}
+        {...({ popover: "manual" } as Record<string, string>)}
+      >
+        {windowNodes}
+        {dockNode}
+      </div>,
+      activeDialog
+    );
+  }
+
+  return (
+    <>
+      <div className="floating-layer">{windowNodes}</div>
+      {dockNode}
     </>
   );
 };

@@ -1,5 +1,9 @@
 import React, { useEffect, useLayoutEffect, useRef } from "react";
 import { createPortal } from "react-dom";
+import {
+  consumeRecentFloatingEscapeHandled,
+  shouldModalDeferEscape,
+} from "../utils/floatingLayer";
 
 export interface ModalDialogProps {
   open: boolean;
@@ -20,7 +24,15 @@ function hasOpenInlinePopover(): boolean {
 
 function isTargetInsideAuxTopLayer(target: EventTarget | null): boolean {
   if (!(target instanceof Element)) return false;
-  return Boolean(target.closest(".sp-popover, .model-picker-popover, .wf-toast-stack"));
+  return Boolean(
+    target.closest(".sp-popover, .model-picker-popover, .wf-toast-stack, .float-win, .window-dock")
+  );
+}
+
+function hasVisibleTopLayerFloatingWindow(dialogEl: HTMLDialogElement | null): boolean {
+  return Boolean(
+    dialogEl?.querySelector('.floating-layer.is-top-layer[data-has-visible="true"]')
+  );
 }
 
 /**
@@ -74,7 +86,17 @@ export const ModalDialog: React.FC<ModalDialogProps> = ({
 
     const handleCancel = (e: Event) => {
       e.preventDefault();
-      if (!closeOnEsc || hasOpenInlinePopover()) return;
+      const handledByFloatingLayer = consumeRecentFloatingEscapeHandled();
+      if (
+        !closeOnEsc ||
+        shouldModalDeferEscape({
+          hasInlinePopover: hasOpenInlinePopover(),
+          hasVisibleTopLayerFloatingWindow: hasVisibleTopLayerFloatingWindow(el),
+          handledByFloatingLayer,
+        })
+      ) {
+        return;
+      }
       onCloseRef.current();
     };
 
